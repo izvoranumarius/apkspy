@@ -45,8 +45,9 @@ bool isBundle(const std::string& path) {
 }
 
 // An Android App Bundle holds modules (base/, feature folders) instead of APKs. Each module becomes an APK: its
-// protobuf manifest converted to binary XML, dex/*.dex as classes*.dex, lib/, assets/, root/ and res/ as they are.
-// resources.pb (the proto resource table) becomes a resources.arsc with the default-configuration values of simple entries.
+// protobuf manifest converted to binary XML, dex/*.dex as classes*.dex, lib/, assets/ and root/ as they are, and res/
+// with its compiled XML (layouts, drawables, menus... protobuf in a bundle) converted to binary XML too.
+// resources.pb (the proto resource table) becomes a resources.arsc with every entry in every configuration.
 static Result extractAab(ApkArchive& zip, const std::string& bundlePath, const fs::path& dir, const std::string& safeStem) {
     Result res;
     std::vector<std::string> modules;
@@ -104,6 +105,12 @@ static Result extractAab(ApkArchive& zip, const std::string& bundlePath, const f
             if (!safepath::relativePath(target, safe)) continue;
             std::vector<uint8_t> bytes;
             if (!zip.readEntry(e.path, bytes)) continue;
+            if (rel.rfind("res/", 0) == 0 && rel.rfind("res/raw", 0) != 0 && endsWith(lower(rel), ".xml")) {
+                // Compiled resource XML is an aapt2 XmlNode in a bundle; res/raw keeps files as they were written.
+                std::vector<uint8_t> converted;
+                std::string xmlError;
+                if (protoxml::toBinaryXml(bytes, converted, xmlError)) bytes = std::move(converted);
+            }
             mz_zip_writer_add_mem(&w, safe.c_str(), bytes.data(), bytes.size(), MZ_DEFAULT_LEVEL);
         }
         const bool ok = mz_zip_writer_finalize_archive(&w);

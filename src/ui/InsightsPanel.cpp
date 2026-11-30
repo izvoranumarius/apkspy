@@ -5,6 +5,9 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include "analysis/ElfFile.hpp"
+#include "analysis/JniTrace.hpp"
+#include "analysis/NativeCode.hpp"
 #include "analysis/Report.hpp"
 #include "core/Paths.hpp"
 #include "ui/UiUtil.hpp"
@@ -63,10 +66,35 @@ void InsightsPanel::runScan() {
     logRefs_.clear();
     {
         std::shared_ptr<const ApkAnalysis> analysis = analysis_;
-        logJob_ = std::async(std::launch::async, [analysis] {
+        // The app's native libraries for one ABI (the first present of these), so the trace can follow data into native
+        // code that logs it and out of what native methods return. Read here: the archive is not shared across threads.
+        std::vector<std::pair<std::string, std::shared_ptr<std::vector<uint8_t>>>> libraries;
+        if (apk)
+            if (const auto* archive = dynamic_cast<const ApkArchive*>(apk->source.get())) {
+                uint64_t total = 0;
+                for (const char* abi : {"arm64-v8a", "armeabi-v7a", "x86_64", "x86"}) {
+                    const std::string prefix = std::string("lib/") + abi + "/";
+                    for (const auto& e : archive->entries()) {
+                        if (e.path.rfind(prefix, 0) != 0 || e.path.size() < 4 || e.path.compare(e.path.size() - 3, 3, ".so") != 0) continue;
+                        if ((total += e.size) > 160ull * 1024 * 1024) break;  // a size bound for the worker
+                        auto bytes = std::make_shared<std::vector<uint8_t>>();
+                        if (archive->readEntry(e.path, *bytes)) libraries.push_back({e.path, std::move(bytes)});
+                    }
+                    if (!libraries.empty()) break;
+                }
+            }
+        logJob_ = std::async(std::launch::async, [analysis, libraries] {
             LogRows found;
             std::vector<ApkAnalysis::LogSite> sites = analysis->logSites(20000);
-            analysis->traceLogs(sites, insights::sensitiveName);
+            std::vector<std::shared_ptr<const NativeCode>> code;
+            for (const auto& [path, bytes] : libraries) {
+                std::string err;
+                if (auto elf = ElfFile::parse(bytes, path, err))
+                    if (auto nc = NativeCode::build(elf, nullptr, err)) code.push_back(nc);
+            }
+            jnitrace::Natives natives(std::move(code));
+            analysis->traceLogs(sites, insights::sensitiveName,
+                                [&](const std::string& c, const std::string& n, const std::string& p, bool st) { return natives.facts(c, n, p, st); });
             for (ApkAnalysis::LogSite& site : sites) {
                 const insights::LogVerdict verdict = insights::judgeLog({site.messageConstant, std::move(site.constants), std::move(site.appended),
                                                                          std::move(site.calls), site.traced, std::move(site.flows)});
@@ -722,7 +750,8 @@ void InsightsPanel::drawContents() {
     if (exportBrowser_.render(), exportBrowser_.takeAccepted(picked)) saveExport(picked);
     if (!status_.empty()) ImGui::TextDisabled("%s", status_.c_str());
 
-    if (!ImGui::BeginTabBar("##insights")) return;
+    // Scroll rather than squeeze: the panel often sits in a side column, where squeezed labels read "Ove... Secr..."
+    if (!ImGui::BeginTabBar("##insights", ImGuiTabBarFlags_FittingPolicyScroll)) return;
     if (scanned_) {
         const ImGuiTabItemFlags ovFlags = selectOverview_ ? ImGuiTabItemFlags_SetSelected : 0;
         selectOverview_ = false;

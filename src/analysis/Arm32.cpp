@@ -208,7 +208,7 @@ bool vfpDecode(Insn& in, uint32_t w, bool thumb, const std::string& c) {
                 return true;
             }
             if (opc2 == 0xC || opc2 == 0xD) {  // vcvt float -> int
-                in.mnemonic = std::string(op ? "vcvt" : "vcvtr") + c + (opc2 == 0xD ? ".s32" : ".u32") + fmt;
+                in.mnemonic = std::string((w >> 7) & 1 ? "vcvt" : "vcvtr") + c + (opc2 == 0xD ? ".s32" : ".u32") + fmt;  // bit 7: toward zero
                 in.operands = vfpReg(false, vd, dBit) + ", " + m;
                 return true;
             }
@@ -1432,10 +1432,66 @@ Insn arm32(uint32_t w, uint64_t addr) {
             return in;
         }
     }
+    if (cond != 0xF && (w & 0x0FA00070) == 0x07A00050) {  // sbfx / ubfx rd, rn, #lsb, #width
+        in.mnemonic = std::string((w >> 22) & 1 ? "ubfx" : "sbfx") + c;
+        in.operands = reg((w >> 12) & 15) + ", " + reg(w & 15) + ", #" + std::to_string((w >> 7) & 31) + ", #" + std::to_string(((w >> 16) & 31) + 1);
+        return in;
+    }
+    if (cond != 0xF && (w & 0x0FE00070) == 0x07C00010) {  // bfc / bfi rd, (rn,) #lsb, #width
+        const unsigned lsb = (w >> 7) & 31, msb = (w >> 16) & 31, rn = w & 15;
+        if (msb >= lsb) {
+            in.mnemonic = std::string(rn == 15 ? "bfc" : "bfi") + c;
+            in.operands = reg((w >> 12) & 15) + (rn == 15 ? std::string() : ", " + reg(rn)) + ", #" + std::to_string(lsb) + ", #" + std::to_string(msb - lsb + 1);
+            return in;
+        }
+    }
+    if (cond != 0xF && (w & 0x0FF000F0) == 0x00600090) {  // mls rd, rn, rm, ra
+        in.mnemonic = "mls" + c;
+        in.operands = reg((w >> 16) & 15) + ", " + reg(w & 15) + ", " + reg((w >> 8) & 15) + ", " + reg((w >> 12) & 15);
+        return in;
+    }
+    if (cond != 0xF && (w & 0x0F8003F0) == 0x06800070 && ((w >> 20) & 7) >= 2) {  // sxtb / uxth / uxtab ... with a rotation
+        static const char* const names[8] = {"", "", "sxtb", "sxth", "", "", "uxtb", "uxth"};
+        const unsigned op = (w >> 20) & 7, rn = (w >> 16) & 15, rot = ((w >> 10) & 3) * 8;
+        if (names[op][0]) {
+            const std::string base = names[op];
+            in.mnemonic = (rn == 15 ? base : base.substr(0, 3) + "a" + base.substr(3)) + c;
+            in.operands = reg((w >> 12) & 15) + (rn == 15 ? std::string() : ", " + reg(rn)) + ", " + reg(w & 15) + (rot ? ", ror #" + std::to_string(rot) : std::string());
+            return in;
+        }
+    }
+    if (cond != 0xF && (w & 0x0FF0F0D0) == 0x0750F010) {  // smmul{r} rd, rn, rm
+        in.mnemonic = std::string((w >> 5) & 1 ? "smmulr" : "smmul") + c;
+        in.operands = reg((w >> 16) & 15) + ", " + reg(w & 15) + ", " + reg((w >> 8) & 15);
+        return in;
+    }
+    if (cond != 0xF && (w & 0x0F000010) == 0x0E000010 && ((w >> 9) & 7) == 7) {  // mrc / mcr on p14 / p15 (debug, system control)
+        const bool load = (w >> 20) & 1;
+        in.mnemonic = std::string(load ? "mrc" : "mcr") + c;
+        in.operands = "p" + std::to_string((w >> 8) & 15) + ", #" + std::to_string((w >> 21) & 7) + ", " + reg((w >> 12) & 15) + ", c" +
+                      std::to_string((w >> 16) & 15) + ", c" + std::to_string(w & 15) + ", #" + std::to_string((w >> 5) & 7);
+        return in;
+    }
+    if (cond == 0xF && (w & 0xFF70F010) == 0xF750F000) {  // pld [rn, +/-rm, shift #imm]
+        const unsigned amount = (w >> 7) & 31, type = (w >> 5) & 3;
+        static const char* const shifts[4] = {"lsl", "lsr", "asr", "ror"};
+        in.mnemonic = "pld";
+        std::string shift;
+        if (type == 3 && amount == 0) shift = ", rrx";
+        else if (amount || type) shift = std::string(", ") + shifts[type] + " #" + std::to_string(amount ? amount : 32);
+        in.operands = "[" + reg((w >> 16) & 15) + ", " + ((w >> 23) & 1 ? "" : "-") + reg(w & 15) + shift + "]";
+        return in;
+    }
+    if (cond == 0xF && (w & 0xFF70F000) == 0xF550F000) {  // pld [rn, #+/-imm12]
+        const unsigned imm = w & 0xFFF;
+        in.mnemonic = (w >> 22) & 1 ? "pld" : "pldw";
+        in.operands = "[" + reg((w >> 16) & 15) + (imm ? std::string(", #") + ((w >> 23) & 1 ? "" : "-") + std::to_string(imm) : std::string()) + "]";
+        return in;
+    }
     if (cond != 0xF && (a32Extra(in, w, c) || vfpDecode(in, w, false, c) || neonDup(in, w, c))) return in;
     if (cond == 0xF && neonDecode(in, w)) return in;
     in.known = false;
-    char buf[16];
+    char buf[24];
     std::snprintf(buf, sizeof buf, ".word 0x%08x", w);
     in.mnemonic = buf;
     return in;

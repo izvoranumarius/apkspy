@@ -251,6 +251,48 @@ public class EmuFix {
         return b.append('|').append(first).append('|').append(many.size()).toString();
     }
 
+    // More of the JDK decoders use: a seeded Random, in-memory streams, Base64 encoding, String.format, CRC32, charsets.
+    public static String libraries(String s) {
+        try {
+            java.util.Random r = new java.util.Random(42 + s.length());
+            StringBuilder b = new StringBuilder();
+            b.append(r.nextInt()).append('|').append(r.nextInt(100)).append('|').append(r.nextInt(64)).append('|').append(r.nextLong()).append('|')
+                    .append(r.nextBoolean()).append('|').append(r.nextDouble()).append('|').append(r.nextFloat()).append('|');
+            byte[] noise = new byte[6];
+            r.nextBytes(noise);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            out.write(s.getBytes(java.nio.charset.Charset.forName("UTF-8")));
+            out.write(noise, 1, 3);
+            out.write(0x41);
+            byte[] all = out.toByteArray();
+            java.io.ByteArrayInputStream in = new java.io.ByteArrayInputStream(all);
+            int first = in.read();
+            byte[] rest = new byte[4];
+            int got = in.read(rest);
+            b.append(out.size()).append('|').append(first).append('|').append(got).append('|').append(in.available()).append('|');
+            b.append(Base64.getEncoder().encodeToString(all)).append('|');
+            java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+            crc.update(all);
+            b.append(crc.getValue()).append('|');
+            b.append(String.format("%s-%05d-%x-%X-%c-%-4s|%%", s, 42, 255, -1, 'z', "ab"));
+            return b.toString();
+        } catch (Exception e) {
+            return "failed " + e;
+        }
+    }
+
+    // Android-only classes (no JVM to compare with): TextUtils, android.util.Base64 encoding. Expected values follow
+    // the platform documentation and are checked in the platform test.
+    public static String androidOnly(String s) {
+        StringBuilder b = new StringBuilder();
+        b.append(android.text.TextUtils.isEmpty(s)).append(android.text.TextUtils.isEmpty("")).append('|');
+        b.append(android.text.TextUtils.equals(s, "abc")).append('|');
+        b.append(android.text.TextUtils.join(",", new Object[] {s, 7, 'x'})).append('|');
+        b.append(android.util.Base64.encodeToString(s.getBytes(), android.util.Base64.NO_WRAP)).append('|');
+        b.append(android.util.Base64.encodeToString(s.getBytes(), android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP));
+        return b.toString();
+    }
+
     static final String FOR_OAEP = "@FOR_OAEP@";  // RSA/ECB/OAEPWithSHA-256AndMGF1Padding, encrypted by the JDK
 
     public static String oaep(String s) {

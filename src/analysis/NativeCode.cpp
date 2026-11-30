@@ -1,6 +1,9 @@
 #include "analysis/NativeCode.hpp"
 #include <algorithm>
+#include <deque>
+#include <functional>
 #include <map>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -542,6 +545,18 @@ void NativeCode::discoverFunctions() {
         auto it = std::upper_bound(fns.begin(), fns.end(), a, [](uint64_t x, const Function& f) { return x < f.addr; });
         return it != fns.begin() && a < std::prev(it)->addr + std::prev(it)->size;
     };
+    // Natives registered through RegisterNatives tables start functions too (often static, without a symbol), named
+    // after the Java method they implement.
+    std::map<uint64_t, std::string> registered;
+    {
+        std::set<std::string> used;
+        for (const auto& reg : elf_->jniRegistrations()) {
+            if (!reg.fnAddr || !inCode(reg.fnAddr) || registered.count(reg.fnAddr)) continue;
+            std::string name = reg.name;
+            if (!used.insert(name).second) name += "_" + hex(reg.fnAddr).substr(2);  // overloads, or two classes' natives
+            registered[reg.fnAddr] = name;
+        }
+    }
     std::vector<Function> discovered;
     uint64_t last = UINT64_MAX;
     for (const Ref& r : refs_) {
@@ -551,9 +566,21 @@ void NativeCode::discoverFunctions() {
         if (std::binary_search(known.begin(), known.end(), r.target) || !inCode(r.target)) continue;
         Function f;
         f.addr = r.target;
-        f.name = "sub_" + hex(r.target).substr(2);
+        const auto named = registered.find(r.target);
+        f.name = named != registered.end() ? named->second : "sub_" + hex(r.target).substr(2);
         f.kind = FunctionKind::Discovered;
         f.thumb = isa_ == Isa::Arm32 && modeAtAddr(r.target) == 't';
+        discovered.push_back(std::move(f));
+    }
+    for (const auto& [addr, name] : registered) {
+        if (std::binary_search(known.begin(), known.end(), addr) ||
+            std::any_of(discovered.begin(), discovered.end(), [&](const Function& f) { return f.addr == addr; }))
+            continue;
+        Function f;
+        f.addr = addr;
+        f.name = name;
+        f.kind = FunctionKind::Discovered;
+        f.thumb = isa_ == Isa::Arm32 && modeAtAddr(addr) == 't';
         discovered.push_back(std::move(f));
     }
     fns.insert(fns.end(), std::make_move_iterator(discovered.begin()), std::make_move_iterator(discovered.end()));
@@ -928,8 +955,12 @@ const NativeCode::Line* writerOf(const std::vector<NativeCode::Line>& lines, siz
     for (size_t i = before, steps = 0; i-- > 0 && steps < window; ++steps) {
         const std::string& m = lines[i].insn.mnemonic;
         if (m == "cmp" || m == "test" || m.rfind("st", 0) == 0 || m == "push") continue;
+        // Branches read their register (cbnz x1, L): they do not write it.
+        const native::Flow flow = lines[i].insn.flow;
+        if (flow == native::Flow::CondJump || flow == native::Flow::Jump) continue;
         const std::vector<std::string> ops = operandList(lines[i].insn.operands);
-        if (!ops.empty() && regKey(ops[0]) == key) {
+        const bool pair = (m == "ldp" || m == "ldnp" || m == "ldpsw") && ops.size() >= 2 && regKey(ops[1]) == key;
+        if ((!ops.empty() && regKey(ops[0]) == key) || pair) {
             index = i;
             return &lines[i];
         }
@@ -939,6 +970,154 @@ const NativeCode::Line* writerOf(const std::vector<NativeCode::Line>& lines, siz
 
 }  // namespace
 
+namespace {
+// The constant address an instruction puts in its destination: adrp + add and literal references the listing
+// resolved, adr, and x86-64 rip-relative lea (whose target the decoder keeps even when it is not annotated).
+uint64_t formedAddress(const NativeCode::Line& l) {
+    const std::string& m = l.insn.mnemonic;
+    if ((m == "add" || m == "adr" || m == "adr.w" || m == "lea") && l.dataAddr) return l.dataAddr;
+    if ((m == "adr" || m == "adr.w") && l.insn.target) return l.insn.target;
+    if (m == "lea" && l.insn.target && l.insn.operands.find("[rip") != std::string::npos) return l.insn.target;
+    return 0;
+}
+}  // namespace
+
+// The constant address register `reg` holds on entry to line `at`, found by walking the control flow backwards:
+// every path has to reach the same address formation (adrp + add, adr, lea), or a copy of a register that does.
+bool NativeCode::addressAt(const std::vector<Line>& lines, size_t at, const std::string& reg, uint64_t& value, std::vector<uint64_t>* lenient) const {
+    const size_t n = lines.size();
+    if (at >= n || n > 20000) return false;
+    std::unordered_map<uint64_t, size_t> lineAt;
+    for (size_t i = 0; i < n; ++i) lineAt[lines[i].insn.addr] = i;
+    std::vector<std::vector<size_t>> preds(n);
+    for (size_t i = 0; i < n; ++i) {
+        const native::Insn& in = lines[i].insn;
+        const native::Flow f = in.flow;
+        if (i + 1 < n && (f == native::Flow::Normal || f == native::Flow::Call || f == native::Flow::IndirectCall || f == native::Flow::CondJump))
+            preds[i + 1].push_back(i);
+        if ((f == native::Flow::Jump || f == native::Flow::CondJump) && in.hasTarget)
+            if (const auto t = lineAt.find(in.target); t != lineAt.end()) preds[t->second].push_back(i);
+    }
+    // Other jump tables of the function lead somewhere too (not while one is being worked out: no recursion).
+    static thread_local int nested = 0;
+    if (nested == 0) {
+        ++nested;
+        for (size_t i = 0; i < n; ++i) {
+            if (lines[i].insn.flow != native::Flow::IndirectJump || i == at) continue;
+            std::vector<uint64_t> targets;
+            std::string index;
+            if (jumpTable(lines, i, targets, index))
+                for (uint64_t t : targets)
+                    if (const auto j = lineAt.find(t); t && j != lineAt.end()) preds[j->second].push_back(i);
+        }
+        --nested;
+    }
+    // Registers a call may change.
+    const auto clobbered = [&](const std::string& key) {
+        if (isa_ == Isa::Arm64) return key.size() > 1 && key[0] == 'x' && std::atoi(key.c_str() + 1) <= 18;
+        if (isa_ == Isa::X86_64) return key == "ax" || key == "cx" || key == "dx" || key == "si" || key == "di" || key == "r8" || key == "r9" || key == "r10" || key == "r11";
+        if (isa_ == Isa::X86) return key == "ax" || key == "cx" || key == "dx";
+        return key == "r0" || key == "r1" || key == "r2" || key == "r3" || key == "r12" || key == "lr";
+    };
+    std::set<std::pair<size_t, std::string>> seen;
+    // The value of a register on entry to a line. Breadth first: lenient, the nearest constant wins.
+    std::deque<std::pair<size_t, std::string>> work{{at, regKey(reg)}};
+    bool found = false;
+    for (int budget = 0; !work.empty(); ++budget) {
+        if (budget > 60000) return false;
+        auto [line, key] = work.front();
+        work.pop_front();
+        if (!seen.insert({line, key}).second) continue;  // a loop brings nothing new
+        if (preds[line].empty()) {
+            if (line == 0 && !lenient) return false;  // the function's entry: unknown
+            continue;                     // reached only through an indirect jump (a case of this switch): nothing new
+        }
+        for (size_t p : preds[line]) {
+            const native::Insn& in = lines[p].insn;
+            if (in.flow == native::Flow::Call || in.flow == native::Flow::IndirectCall) {
+                if (clobbered(key)) {
+                    if (lenient) continue;  // lenient: a path that cannot hold the table is not the one taken
+                    return false;
+                }
+                work.push_back({p, key});
+                continue;
+            }
+            const std::string& m = in.mnemonic;
+            const std::vector<std::string> ops = operandList(in.operands);
+            const bool writes = !ops.empty() && regKey(ops[0]) == key && m != "cmp" && m != "test" && m.rfind("st", 0) != 0 && m != "push" &&
+                                in.flow == native::Flow::Normal;
+            if (!writes) {
+                work.push_back({p, key});
+                continue;
+            }
+            uint64_t v = formedAddress(lines[p]);
+            if (v) {
+            } else if (m == "mov" && ops.size() == 2 && !ops[1].empty() && ops[1][0] != '#' && ops[1].find('[') == std::string::npos &&
+                     !std::isdigit(static_cast<unsigned char>(ops[1][0]))) {
+                work.push_back({p, regKey(ops[1])});
+                continue;
+            } else {
+                if (lenient) continue;
+                return false;
+            }
+            if (lenient) {  // every constant, nearest first
+                if (std::find(lenient->begin(), lenient->end(), v) == lenient->end()) lenient->push_back(v);
+                continue;
+            }
+            if (found && v != value) return false;
+            value = v;
+            found = true;
+        }
+    }
+    return lenient ? !lenient->empty() : found;
+}
+
+// i386: the value of `reg` before line `before` when it is an address the code computes from its own position (a
+// call to __x86.get_pc_thunk.<reg>, then adds of constants), or from the GOT base in ebx.
+bool NativeCode::pcRelative(const std::vector<Line>& lines, size_t before, const std::string& reg, uint64_t& value) const {
+    int64_t added = 0;
+    const std::string key = regKey(reg);
+    for (size_t i = before, steps = 0; i-- > 0 && steps < 24; ++steps) {
+        const native::Insn& in = lines[i].insn;
+        if (in.flow == native::Flow::Call && in.hasTarget) {
+            const native::Insn thunk = decodeAt(in.target, false);
+            const std::vector<std::string> t = operandList(thunk.operands);
+            if (thunk.mnemonic == "mov" && t.size() == 2 && regKey(t[0]) == key && t[1].find("[esp]") != std::string::npos &&
+                decodeAt(in.target + thunk.size, false).flow == native::Flow::Return) {
+                value = (in.addr + in.size + static_cast<uint64_t>(added)) & 0xFFFFFFFFull;
+                return true;
+            }
+            return false;  // any other call clobbers the register
+        }
+        const std::vector<std::string> ops = operandList(in.operands);
+        if (ops.empty() || regKey(ops[0]) != key) continue;
+        if (in.mnemonic == "pop" && in.addr >= 5) {  // call next; pop reg (the call may end the previous function)
+            const native::Insn call = decodeAt(in.addr - 5, false);
+            if (call.flow == native::Flow::Call && call.hasTarget && call.target == in.addr) {
+                value = (in.addr + static_cast<uint64_t>(added)) & 0xFFFFFFFFull;
+                return true;
+            }
+            return false;
+        }
+        if ((in.mnemonic == "add" || in.mnemonic == "sub") && ops.size() == 2 && !ops[1].empty() &&
+            (std::isdigit(static_cast<unsigned char>(ops[1][0])) || ops[1][0] == '-')) {
+            const long long v = std::strtoll(ops[1].c_str(), nullptr, 0);
+            added += in.mnemonic == "add" ? v : -v;
+            continue;
+        }
+        if (in.mnemonic == "lea" && ops.size() == 2 && gotBase_) {  // lea ecx, [ebx + off]
+            const std::string inner = bracketed(ops[1]);
+            const size_t sign = inner.find_first_of("+-");
+            if (sign == std::string::npos || inner.substr(0, sign) != "ebx") return false;
+            const long long off = std::strtoll(inner.c_str() + sign + (inner[sign] == '+' ? 1 : 0), nullptr, 0);
+            value = (gotBase_ + static_cast<uint64_t>(off + added)) & 0xFFFFFFFFull;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 bool NativeCode::tailJump(const std::vector<Line>& lines, size_t at) const {
     if (at >= lines.size() || lines[at].insn.flow != native::Flow::IndirectJump) return false;
     const native::Insn& jump = lines[at].insn;
@@ -947,6 +1126,16 @@ bool NativeCode::tailJump(const std::vector<Line>& lines, size_t at) const {
     if (jump.mnemonic == "bx") return true;  // ARM switches use tbb / ldr pc / mov pc, never bx
     if (jump.mnemonic != "br" && jump.mnemonic != "jmp") return false;
     if (ops[0].find('[') != std::string::npos) return ops[0].find("*4") == std::string::npos && ops[0].find("*8") == std::string::npos;
+    // What a call just returned (a pointer from dlsym): jmp rax / br x0 right after the call.
+    const std::string key = regKey(ops[0]);
+    if (key == "ax" || key == "x0" || key == "r0")
+        for (size_t k = at, steps = 0; k-- > 0 && steps < 24; ++steps) {
+            const native::Insn& in = lines[k].insn;
+            if (in.flow == native::Flow::Call || in.flow == native::Flow::IndirectCall) return true;
+            if (in.flow == native::Flow::CondJump || in.flow == native::Flow::Jump) continue;
+            const std::vector<std::string> o = operandList(in.operands);
+            if (!o.empty() && regKey(o[0]) == key && in.mnemonic != "test" && in.mnemonic != "cmp" && in.mnemonic.rfind("st", 0) != 0) break;
+        }
     // A register that was simply loaded (a vtable slot, a callback) or came in as a parameter; a switch computes it.
     size_t i = 0;
     const Line* writer = writerOf(lines, at, ops[0], i);
@@ -956,7 +1145,7 @@ bool NativeCode::tailJump(const std::vector<Line>& lines, size_t at) const {
     return load;
 }
 
-bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vector<uint64_t>& targets, std::string& index) const {
+bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vector<uint64_t>& targets, std::string& index, bool external) const {
     targets.clear();
     if (at >= lines.size()) return false;
     const native::Insn& jump = lines[at].insn;
@@ -970,6 +1159,10 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
     if (probe) count = 64;
     // Every entry must land on an instruction of this listing; when probing, the first that does not ends the table.
     const auto onInstruction = [&](uint64_t target) {
+        if (external) {  // a table of other functions' entry points
+            const Function* f = functionAt(target);
+            return f && f->addr == target && (lines.empty() || target < lines.front().insn.addr || target > lines.back().insn.addr);
+        }
         const auto found = std::lower_bound(lines.begin(), lines.end(), target, [](const Line& l, uint64_t v) { return l.insn.addr < v; });
         return found != lines.end() && found->insn.addr == target;
     };
@@ -978,15 +1171,82 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
     unsigned size = 4, scale = 1;
     bool sign = false;
     // The value of the register that holds the table's address.
-    const auto addressIn = [&](const std::string& reg, size_t before, uint64_t& value) {
+    // Follows register copies (mov x12, x10) and a pointer kept in a stack slot (str x1, [x29, #0x68] ... ldr x1, [x29, #0x68]).
+    std::function<bool(const std::string&, size_t, uint64_t&, int)> addressFrom = [&](const std::string& reg, size_t before, uint64_t& value, int depth) {
         size_t i = 0;
         const Line* l = writerOf(lines, before, reg, i, 3000);  // a table address kept in a register through a loop
-        if (!l) return false;
+        if (!l || depth > 4) return false;
         const std::string& m = l->insn.mnemonic;
-        if ((m == "add" || m == "adr" || m == "lea") && l->dataAddr) value = l->dataAddr;
-        else if (m == "adr" && l->insn.target) value = l->insn.target;
-        else return false;
+        const std::vector<std::string> w = operandList(l->insn.operands);
+        if (const uint64_t formed = formedAddress(*l)) value = formed;
+        else if (m == "mov" && w.size() == 2 && !w[1].empty() && w[1][0] != '#' && w[1].find('[') == std::string::npos &&
+                 !std::isdigit(static_cast<unsigned char>(w[1][0])))
+            return addressFrom(w[1], i, value, depth + 1);
+        else if ((m == "ldr" || m == "ldur") && w.size() == 2 && (w[1].rfind("[x29", 0) == 0 || w[1].rfind("[sp", 0) == 0) && w[1].back() == ']') {
+            for (size_t k = i, steps = 0; k-- > 0 && steps < 3000; ++steps) {  // the store that filled the slot
+                const std::string& sm = lines[k].insn.mnemonic;
+                const std::vector<std::string> sw = operandList(lines[k].insn.operands);
+                if ((sm == "str" || sm == "stur") && sw.size() == 2 && sw[1] == w[1]) return addressFrom(sw[0], k, value, depth + 1);
+            }
+            return false;
+        } else {
+            return false;
+        }
         return true;
+    };
+    // Last resort, with a bounds check only (every entry must then land on an instruction): the one table address
+    // the function ever puts in that register.
+    const auto onlyAddress = [&](const std::string& reg, uint64_t& value) {
+        if (probe) return false;
+        const std::string key = regKey(reg);
+        bool found = false;
+        for (const Line& l : lines) {
+            const std::vector<std::string> w = operandList(l.insn.operands);
+            const std::string& m = l.insn.mnemonic;
+            if (w.empty() || regKey(w[0]) != key || !(m == "lea" || m == "add" || m == "adr") || !l.dataAddr) continue;
+            if (found && value != l.dataAddr) return false;
+            value = l.dataAddr;
+            found = true;
+        }
+        return found;
+    };
+    // Last resort when the register's value cannot be followed (kept in a stack slot, say), with a bounds check only:
+    // of the addresses this function computes, the one table whose every entry lands on an instruction.
+    const auto onlyTable = [&](unsigned entrySize, unsigned entryScale, bool entrySigned, uint64_t displacement, uint64_t& value,
+                               const std::string& reg, size_t before) {
+        if (probe) return false;
+        const auto fits = [&](uint64_t c) {
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t word = 0;
+                if (!readData32(c + displacement + i * entrySize, word)) return false;
+                const int64_t v = entrySize == 4 ? (entrySigned ? static_cast<int32_t>(word) : static_cast<int64_t>(word)) : static_cast<int64_t>(word & 0xFFFF);
+                if (!onInstruction(c + static_cast<uint64_t>(v * entryScale))) return false;
+            }
+            return true;
+        };
+        // The nearest constant that reaches the register (ignoring paths that never produce one) ...
+        std::vector<uint64_t> reaching;
+        uint64_t ignored = 0;
+        if (addressAt(lines, before, reg, ignored, &reaching))
+            for (uint64_t c : reaching)
+                if (fits(c)) return value = c, true;
+        // ... else the one address the function computes that fits.
+        std::set<uint64_t> candidates;
+        for (const Line& l : lines)
+            if (const uint64_t formed = formedAddress(l)) candidates.insert(formed);
+        bool found = false;
+        for (uint64_t c : candidates) {
+            if (!fits(c)) continue;
+            if (found) return false;  // two fit: not sure which
+            value = c;
+            found = true;
+        }
+        return found;
+    };
+    const auto addressIn = [&](const std::string& reg, size_t before, uint64_t& value) {
+        // Lenient (paths that never produce a constant are ignored) only with a bounds check, whose every entry then
+        // has to land on an instruction.
+        return addressFrom(reg, before, value, 0) || addressAt(lines, before, reg, value) || onlyAddress(reg, value);
     };
 
     if (isa_ == Isa::Arm32 && jump.mnemonic == "mov" && ops.size() == 2 && ops[0] == "pc") {
@@ -1007,6 +1267,48 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
         }
         return true;
     }
+    if (isa_ == Isa::Arm32 && jump.mnemonic.rfind("add", 0) == 0 && ops.size() == 3 && ops[0] == "pc") {
+        // add pc, pc, r12 after ldr r12, [pc, r5]: offsets from the add's pc, right after it, the index already in bytes.
+        if (ops[1] == "pc" && at > 0) {
+            const native::Insn& load = lines[at - 1].insn;
+            const std::vector<std::string> inner = operandList(bracketed(load.operands));
+            const std::vector<std::string> lo = operandList(load.operands);
+            if (load.mnemonic != "ldr" || lo.empty() || lo[0] != ops[2] || inner.size() != 2 || inner[0] != "pc" || jump.thumb) return false;
+            const uint64_t start = load.addr + 8, from = jump.addr + 8;
+            size_t valid = 0, misses = 0;
+            for (size_t i = 0; i < 64 && misses < 2; ++i) {
+                uint32_t word = 0;
+                if (!readData32(start + 4 * i, word)) break;
+                const uint64_t target = (from + word) & 0xFFFFFFFFull;
+                if (onInstruction(target)) targets.push_back(target), ++valid, misses = 0;
+                else targets.push_back(0), misses += valid ? 1 : 0;  // 0: no case for this value
+            }
+            while (!targets.empty() && targets.back() == 0) targets.pop_back();
+            if (valid < 2) return targets.clear(), false;
+            index = inner[1] + " >> 2";
+            return true;
+        }
+        // mov r0, r0, lsl #2; adr r1, T; ldr r0, [r0, r1]; add pc, r0, r1: offsets from the table T.
+        size_t loadAt = 0;
+        const Line* load = writerOf(lines, at, ops[1], loadAt);
+        if (!load || load->insn.mnemonic != "ldr") return false;
+        const std::vector<std::string> inner = operandList(bracketed(load->insn.operands));
+        if (inner.size() != 2) return false;
+        const std::string tableReg = inner[0] == ops[2] ? inner[0] : inner[1] == ops[2] ? inner[1] : std::string();
+        if (tableReg.empty() || !addressIn(tableReg, loadAt, table)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t word = 0;
+            if (!readData32(table + 4 * i, word)) return false;
+            const uint64_t target = (table + word) & 0xFFFFFFFFull;
+            if (!onInstruction(target)) {
+                if (probe && targets.size() >= 2) break;
+                return targets.clear(), false;
+            }
+            targets.push_back(target);
+        }
+        index = compared.empty() ? ops[1] + " >> 2" : compared;  // without a bounds check: the byte offset it loads with
+        return true;
+    }
     // ldr pc, [pc, rN, lsl #2]: a table of absolute addresses right after the instruction (A32 pc + 8, Thumb aligned + 4).
     if (isa_ == Isa::Arm32 && jump.mnemonic.rfind("ldr", 0) == 0 && ops.size() == 2 && ops[0] == "pc" && !probe) {
         const std::vector<std::string> inner = operandList(bracketed(jump.operands));
@@ -1025,13 +1327,52 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
     if (isa_ == Isa::Arm32) {
         if (jump.mnemonic != "tbb" && jump.mnemonic != "tbh") return false;
         const std::vector<std::string> inner = operandList(bracketed(jump.operands));
-        if (inner.size() < 2 || inner[0] != "pc") return false;
+        if (inner.size() < 2) return false;
         index = inner[1];
         table = base = jump.addr + 4;
+        if (inner[0] != "pc" && !addressIn(inner[0], at, table)) return false;  // adr.w r1, table; tbh [r1, r0, lsl #1]
         size = jump.mnemonic == "tbh" ? 2 : 1;
         scale = 2;
     } else {
         if (jump.mnemonic != (isa_ == Isa::Arm64 ? "br" : "jmp") || ops.size() != 1 || ops[0].find('[') != std::string::npos) return false;
+        if (isa_ == Isa::Arm64 && !external) {
+            // adrp x12, base; add x12, x12, #lo; sub x12, x12, x5, lsl #6; add x12, x12, x5, lsl #3; br x12: the target
+            // steps through an unrolled run by a multiple of x5.
+            std::string reg = ops[0], step;
+            int64_t multiple = 0;
+            uint64_t start = 0;
+            size_t k = at;
+            for (int depth = 0; depth < 8; ++depth) {
+                size_t w = 0;
+                const Line* l = writerOf(lines, k, reg, w, 40);
+                if (!l) break;
+                const std::string& m = l->insn.mnemonic;
+                const std::vector<std::string> a = operandList(l->insn.operands);
+                if ((m == "add" || m == "sub") && a.size() == 4 && regKey(a[1]) == regKey(reg) && a[3].rfind("lsl #", 0) == 0 &&
+                    (step.empty() || regKey(a[2]) == regKey(step))) {
+                    step = a[2];
+                    const int shift = std::atoi(a[3].c_str() + 5);
+                    multiple += (m == "add" ? 1 : -1) * (int64_t(1) << shift);
+                    k = w;
+                    continue;
+                }
+                if ((m == "add" || m == "adr") && l->dataAddr) start = l->dataAddr;
+                else if (m == "adr" && l->insn.target) start = l->insn.target;
+                break;
+            }
+            if (start && multiple && !step.empty()) {
+                for (size_t i = 0; i < 64; ++i) {
+                    const uint64_t target = start + static_cast<uint64_t>(multiple * static_cast<int64_t>(i));
+                    if (!onInstruction(target)) break;
+                    targets.push_back(target);
+                }
+                if (targets.size() >= 2) {
+                    index = step;
+                    return true;
+                }
+                targets.clear();
+            }
+        }
         size_t addAt = 0;
         const Line* add = writerOf(lines, at, ops[0], addAt);
         if (!add) return false;
@@ -1054,11 +1395,15 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
         }
         if (isa_ == Isa::Arm64) {
             if (a.size() < 3) return false;
-            // add x, loaded, base  |  add x, base, loaded, sxtb #2
+            // add x, loaded, base  |  add x, base, loaded, sxtb #2  |  add x6, x5 (adr), x6 (ldrsh)
             const bool shifted = a.size() == 4;
-            const std::string loaded = shifted ? a[2] : a[1], baseReg = shifted ? a[1] : a[2];
+            std::string loaded = shifted ? a[2] : a[1], baseReg = shifted ? a[1] : a[2];
             size_t loadAt = 0;
             const Line* load = writerOf(lines, addAt, loaded, loadAt);
+            if ((!load || load->insn.mnemonic.rfind("ldr", 0) != 0) && !shifted) {  // the operands the other way round
+                std::swap(loaded, baseReg);
+                load = writerOf(lines, addAt, loaded, loadAt);
+            }
             if (!load || load->insn.mnemonic.rfind("ldr", 0) != 0) return false;
             const std::vector<std::string> inner = operandList(bracketed(load->insn.operands));
             if (inner.size() < 2) return false;
@@ -1069,10 +1414,27 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
             index = inner[1];
             if (!addressIn(inner[0], loadAt, table) || !addressIn(baseReg, addAt, base)) return false;
             if (inner[0] == loaded && !addressIn(baseReg, addAt, table)) return false;
+        } else if (isa_ == Isa::X86 && a.size() == 2 && a[1].find('[') != std::string::npos) {
+            // i386 SSE string code: call __x86.get_pc_thunk.cx; add ecx, table - here; add ecx, [ecx + edx*4]; jmp ecx.
+            const std::string address = bracketed(a[1]);
+            const size_t plus = address.find('+'), star = address.find("*4");
+            if (plus == std::string::npos || star == std::string::npos || star < plus) return false;
+            const std::string rest = address.substr(star + 2);
+            const long long disp = rest.empty() ? 0 : std::strtoll(rest.c_str(), nullptr, 0);
+            const std::string baseReg = address.substr(0, plus);
+            if (regKey(baseReg) != regKey(a[0]) || !pcRelative(lines, addAt, baseReg, table)) return false;
+            base = table;  // entries are relative to the register, the table may sit at a displacement from it
+            table = (table + static_cast<uint64_t>(disp)) & 0xFFFFFFFFull;
+            index = address.substr(plus + 1, star - plus - 1);
+            sign = true;
         } else {
             if (a.size() != 2) return false;
             size_t loadAt = 0;
             const Line* load = writerOf(lines, addAt, a[0], loadAt);
+            if ((!load || load->insn.mnemonic.rfind("mov", 0) != 0) && a[1].find('[') == std::string::npos) {
+                std::swap(a[0], a[1]);  // add rax (table), rcx (loaded)
+                load = writerOf(lines, addAt, a[0], loadAt);
+            }
             if (!load || load->insn.mnemonic.rfind("mov", 0) != 0) return false;
             const std::string address = bracketed(load->insn.operands);
             const size_t star = address.find("*4");
@@ -1085,7 +1447,8 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
             const long long disp = rest.empty() ? 0 : std::strtoll(rest.c_str(), nullptr, 0);
             sign = true;
             if (isa_ == Isa::X86_64) {
-                if (regKey(a[1]) != regKey(baseReg) || !addressIn(baseReg, loadAt, table)) return false;
+                if (regKey(a[1]) != regKey(baseReg)) return false;
+                if (!addressIn(baseReg, loadAt, table) && !onlyTable(4, 1, true, static_cast<uint64_t>(disp), table, baseReg, loadAt)) return false;
                 table += static_cast<uint64_t>(disp);
                 base = table;
             } else {  // position-independent i386: the table and its entries are relative to the GOT base
@@ -1108,6 +1471,10 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
         if (sign && (value >> (size * 8 - 1)) & 1) value |= ~0ull << (size * 8);
         uint64_t target = base + value * scale;
         if (isa_ == Isa::X86 || isa_ == Isa::Arm32) target &= 0xFFFFFFFFull;
+        if (external && value == 0) {  // an unused value (the code tests for a zero entry before it jumps)
+            targets.push_back(0);
+            continue;
+        }
         if (!onInstruction(target)) {
             if (probe && targets.size() >= 2) break;
             return false;
@@ -1115,6 +1482,7 @@ bool NativeCode::jumpTable(const std::vector<Line>& lines, size_t at, std::vecto
         targets.push_back(target);
     }
     if (probe && targets.size() < 2) return false;
+    if (external && std::count(targets.begin(), targets.end(), 0ull) == static_cast<std::ptrdiff_t>(targets.size())) return false;
     if (!compared.empty()) index = compared;
     return true;
 }

@@ -13,6 +13,7 @@
 #include "ui/AnalysisPanel.hpp"
 #include "ui/TextSelect.hpp"
 #include "ui/UiUtil.hpp"
+#include "app/ShortcutKeys.hpp"
 
 namespace {
 
@@ -264,8 +265,8 @@ void AnalysisPanel::drawDecompiler() {
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
             if (following && decompLine_ >= 0) decompilerFollowCall(decomp_.lines[static_cast<size_t>(decompLine_)]);
-        if (ImGui::IsKeyPressed(ImGuiKey_N, false) && !ctrl) startEdit(false);
-        if (ImGui::IsKeyPressed(ImGuiKey_Y, false) && !ctrl) startEdit(true);
+        if (shortcuts::pressed("decompiler-rename")) startEdit(false);  // Settings > Keyboard (Decompiler)
+        if (shortcuts::pressed("decompiler-retype")) startEdit(true);
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) decompToken_.clear(), decompStatus_.clear();
     }
     if (decompScroll_ && decompLine_ >= 0) {

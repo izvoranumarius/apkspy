@@ -576,6 +576,9 @@
     <ClInclude Include="src\analysis\Insights.hpp">
       <Filter>Header Files\analysis</Filter>
     </ClInclude>
+    <ClInclude Include="src\analysis\JniTrace.hpp">
+      <Filter>Header Files\analysis</Filter>
+    </ClInclude>
     <ClInclude Include="src\analysis\NetSecConfig.hpp">
       <Filter>Header Files\analysis</Filter>
     </ClInclude>
@@ -966,6 +969,9 @@
       <Filter>Source Files\analysis</Filter>
     </ClCompile>
     <ClCompile Include="src\analysis\Insights.cpp">
+      <Filter>Source Files\analysis</Filter>
+    </ClCompile>
+    <ClCompile Include="src\analysis\JniTrace.cpp">
       <Filter>Source Files\analysis</Filter>
     </ClCompile>
     <ClCompile Include="src\analysis\NetSecConfig.cpp">

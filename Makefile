@@ -33,6 +33,12 @@ LDLIBS += -framework OpenGL
 else
 LDLIBS += -lGL
 endif
+# The system light / dark setting (src/app/SystemTheme.cpp) is read through CoreFoundation on macOS.
+SYS_LIBS :=
+ifeq ($(UNAME),Darwin)
+SYS_LIBS += -framework CoreFoundation
+endif
+LDLIBS += $(SYS_LIBS)
 
 APP_SRC := $(shell find src -name '*.cpp')
 IMGUI_SRC := $(LIB)/imgui/imgui.cpp $(LIB)/imgui/imgui_draw.cpp $(LIB)/imgui/imgui_tables.cpp \
@@ -52,7 +58,7 @@ UI_SRC := src/app/Application.cpp src/app/Theme.cpp src/app/ThemePresets.cpp src
           src/ui/EditorPanel.cpp src/ui/ExplorerPanel.cpp src/ui/OutputPanel.cpp src/ui/SearchPanel.cpp \
           src/ui/SettingsDialog.cpp src/ui/TitleBar.cpp src/ui/FileBrowser.cpp src/ui/ImageViewer.cpp \
           src/ui/OverviewPanel.cpp src/ui/AnalysisPanel.cpp src/ui/AnalysisNative.cpp src/ui/AnalysisDecompiler.cpp src/ui/BehaviorPanel.cpp src/ui/DiffPanel.cpp src/ui/SecurityPanel.cpp src/ui/DependenciesPanel.cpp src/ui/BookmarksPanel.cpp src/ui/EditsPanel.cpp src/ui/InsightsPanel.cpp src/ui/FridaPanel.cpp src/ui/RepackPanel.cpp src/ui/GraphView.cpp src/ui/ScriptPanel.cpp src/ui/DevicePanels.cpp src/ui/McpSettings.cpp src/ui/TrafficPanel.cpp src/ui/TrafficRepeater.cpp src/ui/TrafficIntercept.cpp src/ui/TrafficRules.cpp src/ui/TrafficComparer.cpp src/ui/TrafficHistory.cpp src/ui/TrafficCerts.cpp src/ui/TrafficTools.cpp src/ui/TrafficRouting.cpp \
-          src/ui/ShellIcons.cpp src/ui/HexView.cpp src/ui/AudioPlayer.cpp src/ui/AudioCodecs.cpp src/ui/VideoPlayer.cpp src/ui/MediaViews.cpp src/ui/TerminalPanel.cpp src/ui/DecoderPanel.cpp src/ui/CommandPalette.cpp src/core/Pty.cpp src/image/Texture.cpp src/image/ImageDecoder.cpp src/app/HeadlessMcp.cpp
+          src/ui/ShellIcons.cpp src/ui/HexView.cpp src/ui/AudioPlayer.cpp src/ui/AudioCodecs.cpp src/ui/VideoPlayer.cpp src/ui/MediaViews.cpp src/ui/TerminalPanel.cpp src/ui/DecoderPanel.cpp src/ui/CommandPalette.cpp src/core/Pty.cpp src/app/ShortcutKeys.cpp src/image/Texture.cpp src/image/ImageDecoder.cpp src/app/HeadlessMcp.cpp
 CORE_SRC := $(filter-out $(UI_SRC),$(APP_SRC))
 
 # miniz and mbedTLS must be compiled as C (gcc), not C++. mbedTLS's own
@@ -108,7 +114,7 @@ $(TEST): tests/apkspy_core_test.cpp $(CORE_SRC) $(MINIZ_OBJ) $(MBEDTLS_OBJ) $(DE
 	@mkdir -p $(@D)
 	$(CXX) -std=c++23 -O1 -g -Wall -Wextra -Wno-unused-parameter $(INCLUDES) \
             tests/apkspy_core_test.cpp $(CORE_SRC) $(MINIZ_OBJ) $(MBEDTLS_OBJ) $(DECOMP_OBJ) \
-            -o $@ -lpthread
+            -o $@ -lpthread $(SYS_LIBS)
 
 # Portable suite (analysis engine, MCP server, device tooling); also built on
 # Windows by tests/ApkSpyTests.vcxproj.
@@ -116,7 +122,7 @@ $(PLATFORM_TEST): tests/apkspy_platform_test.cpp $(CORE_SRC) $(MINIZ_OBJ) $(MBED
 	@mkdir -p $(@D)
 	$(CXX) -std=c++23 -O1 -g -Wall -Wextra -Wno-unused-parameter $(INCLUDES) \
             tests/apkspy_platform_test.cpp $(CORE_SRC) $(MINIZ_OBJ) $(MBEDTLS_OBJ) $(DECOMP_OBJ) \
-            -o $@ -lpthread
+            -o $@ -lpthread $(SYS_LIBS)
 
 $(IMGUI_TEST): tests/imgui_editor_test.cpp $(LIB)/imgui/imgui.cpp $(LIB)/imgui/imgui_draw.cpp \
                  $(LIB)/imgui/imgui_tables.cpp $(LIB)/imgui/imgui_widgets.cpp

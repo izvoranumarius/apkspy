@@ -137,6 +137,7 @@
     <ClInclude Include="src\smali\Validate.hpp" />
     <ClInclude Include="src\edit\Edits.hpp" />
     <ClInclude Include="src\analysis\Insights.hpp" />
+    <ClInclude Include="src\analysis\JniTrace.hpp" />
     <ClInclude Include="src\analysis\Mapping.hpp" />
     <ClInclude Include="src\analysis\NetSecConfig.hpp" />
     <ClInclude Include="src\ui\InsightsPanel.hpp" />
@@ -381,6 +382,7 @@
     <ClCompile Include="src\smali\Validate.cpp" />
     <ClCompile Include="src\edit\Edits.cpp" />
     <ClCompile Include="src\analysis\Insights.cpp" />
+    <ClCompile Include="src\analysis\JniTrace.cpp" />
     <ClCompile Include="src\analysis\Mapping.cpp" />
     <ClCompile Include="src\analysis\NetSecConfig.cpp" />
     <ClCompile Include="src\ui\InsightsPanel.cpp" />

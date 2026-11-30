@@ -85,6 +85,25 @@ public class UiFix {
         Log.d("g", "bag " + bag);
     }
 
+    // Native code (tests/jni_fixture.inc): secretLog writes its argument to the Android log, nativeKey returns a constant.
+    static native void secretLog(String s);
+
+    static native String nativeKey();
+
+    @SuppressWarnings("deprecation")
+    static void toNative(android.telephony.TelephonyManager t) {
+        secretLog(t.getDeviceId());
+        Log.d("k", "key " + nativeKey());
+    }
+
+    // Reflection with constant names reaches a platform source and an app field.
+    static void reflect(android.telephony.TelephonyManager t) throws Exception {
+        java.lang.reflect.Method m = Class.forName("android.telephony.TelephonyManager").getMethod("getDeviceId");
+        Log.d("r", "id " + m.invoke(t));
+        java.lang.reflect.Field f = UiFix.class.getDeclaredField("cached");
+        Log.d("s", "c " + f.get(null));
+    }
+
     static int caller(int a) {
         return nested(a, title);
     }

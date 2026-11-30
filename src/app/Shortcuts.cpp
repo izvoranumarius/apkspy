@@ -65,7 +65,11 @@ bool validKey(const std::string& key) {
     return std::find(n.begin(), n.end(), key) != n.end();
 }
 
-bool parse(const std::string& text, Chord& out) {
+bool acceptable(const Chord& c, bool allowBare) {
+    return c.valid() && (allowBare || c.ctrl || c.shift || c.alt || isFunctionKey(c.key));
+}
+
+bool parse(const std::string& text, Chord& out, bool allowBare) {
     Chord c;
     std::string rest = text;
     // Split on '+', but a trailing "+" key ("Ctrl++") is the plus sign itself (not offered as a key, so reject).
@@ -90,7 +94,7 @@ bool parse(const std::string& text, Chord& out) {
     }
     c.key = canonicalKey(parts.back());
     if (c.key.empty()) return false;
-    if (!c.ctrl && !c.shift && !c.alt && !isFunctionKey(c.key)) return false;  // a bare letter would steal typing
+    if (!acceptable(c, allowBare)) return false;  // a bare letter would steal typing
     out = c;
     return true;
 }
@@ -119,22 +123,62 @@ const std::vector<Action>& actions() {
         {"new-terminal", "New terminal", "Ctrl+Shift+`"},
         {"nav-back", "Navigate back", "Alt+Left"},
         {"nav-forward", "Navigate forward", "Alt+Right"},
+        // Code views: the editor, and the native listing for bookmarks and comments.
+        {"editor-find", "Find in file", "Ctrl+F", "Editor"},
+        {"editor-goto-line", "Go to line", "Ctrl+G", "Editor"},
+        {"editor-find-next", "Next match", "F3", "Editor"},
+        {"editor-find-previous", "Previous match", "Shift+F3", "Editor"},
+        {"toggle-bookmark", "Toggle bookmark (editor, native listing)", "Ctrl+B", "Editor"},
+        {"add-comment", "Comment the line (editor, native listing)", ";", "Editor", true},
+        {"script-run", "Run the script (Scripts panel)", "F5", "Editor"},
+        {"decompiler-rename", "Rename the symbol under the cursor", "N", "Decompiler", true},
+        {"decompiler-retype", "Set the type of the variable under the cursor", "Y", "Decompiler", true},
+        // x64dbg-like debugger keys, while a debug session is attached.
+        {"debug-resume", "Resume", "F9", "Debugger"},
+        {"debug-pause", "Pause", "F12", "Debugger"},
+        {"debug-step-into", "Step into", "F7", "Debugger"},
+        {"debug-step-over", "Step over", "F8", "Debugger"},
+        {"debug-step-out", "Step out", "Shift+F8", "Debugger"},
+        {"debug-run-to-return", "Run to return (step out)", "Ctrl+F9", "Debugger"},
+        // Zoom (the keypad + / - / 0 work with the same modifiers) and workspace switching.
+        {"toggle-drawer", "Show / hide the tools drawer (Analysis: Edits, Repack, Decoder)", "Ctrl+J", "View"},
+        {"zoom-in", "Zoom in", "Ctrl+=", "View"},
+        {"zoom-out", "Zoom out", "Ctrl+-", "View"},
+        {"zoom-reset", "Reset zoom", "Ctrl+0", "View"},
+        {"workspace-1", "Workspace 1", "Ctrl+1", "View"},
+        {"workspace-2", "Workspace 2", "Ctrl+2", "View"},
+        {"workspace-3", "Workspace 3", "Ctrl+3", "View"},
+        {"workspace-4", "Workspace 4", "Ctrl+4", "View"},
+        {"workspace-5", "Workspace 5", "Ctrl+5", "View"},
+        {"workspace-6", "Workspace 6", "Ctrl+6", "View"},
+        {"workspace-7", "Workspace 7", "Ctrl+7", "View"},
+        {"workspace-8", "Workspace 8", "Ctrl+8", "View"},
+        {"workspace-9", "Workspace 9", "Ctrl+9", "View"},
     };
     return k;
 }
 
-namespace {
 const Action* findAction(const std::string& id) {
     for (const Action& a : actions())
         if (id == a.id) return &a;
     return nullptr;
 }
+
+namespace {
 Chord defaultChord(const Action& a) {
     Chord c;
-    parse(a.defaultChord, c);
+    parse(a.defaultChord, c, a.bare);
     return c;
 }
+const Map* g_active = nullptr;
 }  // namespace
+
+const Map& active() {
+    static const Map defaults;
+    return g_active ? *g_active : defaults;
+}
+
+void setActive(const Map* map) { g_active = map; }
 
 Map::Map() = default;
 
@@ -148,7 +192,7 @@ void Map::load(const Settings& settings) {
             continue;
         }
         Chord c;
-        if (parse(v, c) && !(c == defaultChord(a))) custom_[a.id] = c;
+        if (parse(v, c, a.bare) && !(c == defaultChord(a))) custom_[a.id] = c;
     }
     // A file edited by hand can put two actions on one chord: an override that collides with a
     // default or with an override of an earlier action (by id) is dropped.
@@ -185,7 +229,8 @@ bool Map::isCustom(const std::string& id) const { return custom_.count(id) != 0;
 
 bool Map::set(const std::string& id, const Chord& c, std::string& conflict) {
     conflict.clear();
-    if (!findAction(id) || !c.valid()) return false;
+    const Action* action = findAction(id);
+    if (!action || !acceptable(c, action->bare)) return false;
     for (const Action& a : actions())
         if (id != a.id && chord(a.id) == c) {
             conflict = a.id;

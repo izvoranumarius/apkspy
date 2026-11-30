@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -107,16 +108,22 @@ std::string prettyRef(const std::string& ref) {
     return name == "<init>" ? "new " + m : shortName(cls) + "." + m;
 }
 
-// Small round badge before a tree row: C class, I interface, E enum, m method.
+// Small round badge before a tree row: C class, I interface, @ annotation, E enum, m method.
+// The letter is drawn smaller than the row text, so it sits inside the circle with a margin.
 void badge(char letter, ImU32 color) {
     const float h = ImGui::GetTextLineHeight();
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 c(p.x + h * 0.5f, p.y + h * 0.5f);
-    dl->AddCircleFilled(c, h * 0.42f, color);
+    const ImVec2 c(std::round(p.x + h * 0.5f), std::round(p.y + h * 0.5f));
+    const float r = std::round(h * 0.38f);
+    dl->AddCircleFilled(c, r, color, 24);
+    ImFont* font = ImGui::GetFont();
+    const float size = std::round(ImGui::GetFontSize() * 0.68f);
     const char text[2] = {letter, 0};
-    const ImVec2 ts = ImGui::CalcTextSize(text);
-    dl->AddText(ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 255), text);
+    const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.f, text);
+    // Lowercase letters have no ascender: nudge them up a little so they look centred.
+    const float lift = (letter >= 'a' && letter <= 'z') ? size * 0.06f : 0.f;
+    dl->AddText(font, size, ImVec2(std::round(c.x - ts.x * 0.5f), std::round(c.y - ts.y * 0.5f - lift)), IM_COL32(255, 255, 255, 255), text);
     ImGui::Dummy(ImVec2(h, h));
     ImGui::SameLine(0.f, ImGui::GetStyle().ItemInnerSpacing.x);
 }
@@ -551,6 +558,7 @@ void AnalysisPanel::drawClassTree(const ApkAnalysis& a, Root& apk) {
             } else if (row.kind == TreeRow::Class) {
                 const uint32_t flags = a.classDef(classes[row.index]).accessFlags;
                 if (flags & 0x4000) badge('E', IM_COL32(200, 130, 40, 255));
+                else if (flags & 0x2000) badge('@', IM_COL32(150, 130, 60, 255));  // annotation types are interfaces too
                 else if (flags & 0x0200) badge('I', IM_COL32(70, 160, 90, 255));
                 else badge('C', IM_COL32(50, 120, 200, 255));
                 ImGui::TextUnformatted(row.label.c_str());

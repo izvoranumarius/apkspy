@@ -130,7 +130,19 @@ public:
     std::vector<LogSite> logSites(size_t limit) const;
     // `classify(name)` returns what sensitive thing a field, getter or key name stands for, "" when nothing.
     using Classifier = std::function<std::string(std::string_view name)>;
-    void traceLogs(std::vector<LogSite>& sites, const Classifier& classify) const;
+    // What the native implementation of a Java `native` method does with its data (from its library, decompiled):
+    // the Java argument registers (Dalvik positions, `this` first for instance methods) it writes to the Android log,
+    // the ones it hands back, and the string constants it returns. `implementation` names the native function.
+    struct NativeFacts {
+        bool found = false;
+        std::string implementation;
+        std::vector<int> logged, returned;
+        std::vector<std::string> constants;
+    };
+    using NativeOracle = std::function<NativeFacts(const std::string& cls, const std::string& name, const std::string& proto, bool isStatic)>;
+    // `natives`: optional; with it, data passed into native code that logs it becomes a log site of its own (callee
+    // the native method), and what native methods return is followed.
+    void traceLogs(std::vector<LogSite>& sites, const Classifier& classify, const NativeOracle& natives = {}) const;
 
     // Control-flow graph of one method.
     struct BasicBlock {

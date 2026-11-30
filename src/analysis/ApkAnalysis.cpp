@@ -361,7 +361,8 @@ public:
     static constexpr const char* kParameter = "\x01";  // "\x01<n>": whatever the n-th declared argument register holds
     static constexpr uint32_t kParameterObject = 0x80000000u;  // object number of the n-th argument: this + n
 
-    Taint(const ApkAnalysis& a, const ApkAnalysis::Classifier& classify) : A(a), classify_(classify) {}
+    Taint(const ApkAnalysis& a, const ApkAnalysis::Classifier& classify, const ApkAnalysis::NativeOracle& natives)
+        : A(a), classify_(classify), natives_(natives) {}
 
     struct Result {
         std::map<uint32_t, Labels> arguments;  // invoke pc -> labels of the message argument(s) asked for
@@ -508,6 +509,9 @@ private:
         std::map<uint32_t, std::string> text;  // registers holding a known string constant
         std::map<uint32_t, uint32_t> object;   // registers known to hold the same object share a number
         std::map<uint32_t, std::string> from;  // registers holding the object read from an app field ("Lcls;->name")
+        // Registers holding a reflection handle whose target is a constant: "class:Lx;", "method:Lx;->name",
+        // "field:Lx;->name".
+        std::map<uint32_t, std::string> reflect;
     };
 
     // The object in `reg` now holds `labels`: so does every register referring to it, the argument it came in as and
@@ -553,6 +557,11 @@ private:
             if (other == from.from.end() || other->second != it->second) it = to.from.erase(it), changed = true;
             else ++it;
         }
+        for (auto it = to.reflect.begin(); it != to.reflect.end();) {
+            const auto other = from.reflect.find(it->first);
+            if (other == from.reflect.end() || other->second != it->second) it = to.reflect.erase(it), changed = true;
+            else ++it;
+        }
         return changed;
     }
 
@@ -570,6 +579,7 @@ private:
             st.text.erase(r);
             st.object.erase(r);
             st.from.erase(r);
+            st.reflect.erase(r);
             if (l.empty()) st.labels.erase(r);
             else st.labels[r] = std::move(l);
         };
@@ -597,14 +607,19 @@ private:
             const uint32_t number = object != st.object.end() ? object->second : 0;
             const auto field = st.from.find(b);
             const std::string source = field != st.from.end() ? field->second : std::string();
+            const auto handle = st.reflect.find(b);
+            const std::string target = handle != st.reflect.end() ? handle->second : std::string();
             set(a, labelsOf(b));
             if (known) st.text[a] = value;
             if (number) st.object[a] = number;
             if (!source.empty()) st.from[a] = source;
+            if (!target.empty()) st.reflect[a] = target;
         } else if (op >= 0x0a && op <= 0x0c) {
             set(a, last);
             if (lastObject_) st.object[a] = lastObject_;
+            if (!lastReflect_.empty()) st.reflect[a] = lastReflect_;
             lastObject_ = 0;
+            lastReflect_.clear();
         } else if (op == 0x0f || op == 0x10 || op == 0x11) {
             add(result.returned, labelsOf(a));
         } else if (op == 0x1a || op == 0x1b) {
@@ -612,6 +627,7 @@ private:
             st.text[a] = dex.string(in.index);
         } else if ((op >= 0x12 && op <= 0x19) || op == 0x1c) {
             set(a, {});
+            if (op == 0x1c && in.index < dex.typeCount()) st.reflect[a] = "class:" + std::string(dex.typeDescriptor(in.index));  // X.class
         } else if (op == 0x22 || op == 0x23) {  // a new object
             set(a, {});
             st.object[a] = in.pc + 1;
@@ -655,6 +671,101 @@ private:
         }
     }
 
+    static const char* sourceOf(const std::string& sig) {
+        static const std::pair<const char*, const char*> sources[] = {
+            {";->getDeviceId(", "the device id"},    {";->getImei(", "the IMEI"},
+            {";->getSubscriberId(", "the IMSI"},     {";->getSimSerialNumber(", "the SIM serial number"},
+            {";->getLine1Number(", "the phone number"}, {";->getLatitude(", "the location latitude"},
+            {";->getLongitude(", "the location longitude"}, {";->getAccounts(", "the device accounts"},
+            {";->getAccountsByType(", "the device accounts"}, {"Landroid/webkit/CookieManager;->getCookie(", "cookies"},
+            {"Landroid/content/ClipboardManager;->getPrimaryClip(", "the clipboard"}};
+        for (const auto& [pattern, what] : sources)
+            if (sig.find(pattern) != std::string::npos) return what;
+        return nullptr;
+    }
+
+    // A constant that looks like key material rather than text: long, no spaces, letters and digits mixed.
+    static bool secretLike(const std::string& c) {
+        if (c.size() < 16 || c.find(' ') != std::string::npos) return false;
+        const bool letters = std::any_of(c.begin(), c.end(), [](char ch) { return std::isalpha(static_cast<unsigned char>(ch)); });
+        const bool digits = std::any_of(c.begin(), c.end(), [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)); });
+        return letters && digits;
+    }
+
+    // Reflection with constant names: Class.forName("x") / X.class, getMethod / getDeclaredMethod("name"),
+    // getField / getDeclaredField("name"), then Method.invoke, Field.get and Field.set act on what they name.
+    bool reflection(const std::string& cls, const std::string& name, const std::vector<uint32_t>& regs, State& st,
+                    Labels& last, int depth) {
+        const auto textOf = [&](size_t k) {
+            if (k >= regs.size()) return std::string();
+            const auto it = st.text.find(regs[k]);
+            return it == st.text.end() ? std::string() : it->second;
+        };
+        const auto handleOf = [&](size_t k) {
+            if (k >= regs.size()) return std::string();
+            const auto it = st.reflect.find(regs[k]);
+            return it == st.reflect.end() ? std::string() : it->second;
+        };
+        const auto labelsOf = [&](size_t k) {
+            if (k >= regs.size()) return Labels();
+            const auto it = st.labels.find(regs[k]);
+            return it == st.labels.end() ? Labels() : it->second;
+        };
+        if (cls == "Ljava/lang/Class;") {
+            const std::string owner = handleOf(0);
+            if (name == "forName" && !textOf(0).empty()) {
+                std::string n = textOf(0);
+                std::replace(n.begin(), n.end(), '.', '/');
+                lastReflect_ = "class:L" + n + ";";
+                return true;
+            }
+            if (owner.rfind("class:", 0) != 0 || textOf(1).empty()) return false;
+            const std::string member = owner.substr(6) + "->" + textOf(1);
+            if (name == "getMethod" || name == "getDeclaredMethod") lastReflect_ = "method:" + member;
+            else if (name == "getField" || name == "getDeclaredField") lastReflect_ = "field:" + member;
+            else return false;
+            return true;
+        }
+        const std::string handle = handleOf(0);
+        const size_t arrow = handle.find("->");
+        if (arrow == std::string::npos) return false;
+        const std::string targetClass = handle.substr(handle.find(':') + 1, arrow - handle.find(':') - 1), member = handle.substr(arrow + 2);
+        const std::string by = " (by reflection)";
+        if (cls == "Ljava/lang/reflect/Method;" && name == "invoke" && handle.rfind("method:", 0) == 0) {
+            if (const char* what = sourceOf(targetClass + "->" + member + "(")) {
+                last.insert(std::string(what) + by);
+                return true;
+            }
+            if (A.findClass(targetClass)) {  // an app method: its summary, with the arguments packed in the Object[]
+                for (const auto& d : A.findMethodDefs(targetClass, member)) {
+                    if (!d.method.codeOff) continue;
+                    const Summary s = summary(d, depth);
+                    for (const std::string& l : s.returned) {
+                        if (l.empty() || l[0] != kParameter[0]) add(last, {l + by});
+                        else add(last, labelsOf(2));
+                    }
+                    break;
+                }
+                return true;
+            }
+            if (member.size() > 3 && member.rfind("get", 0) == 0 && !sensitive(member.substr(3)).empty()) last.insert(member + "()" + by);
+            return true;
+        }
+        if (cls == "Ljava/lang/reflect/Field;" && handle.rfind("field:", 0) == 0) {
+            if (name.rfind("get", 0) == 0) {
+                if (!sensitive(member).empty()) last.insert("field " + member + by);
+                if (A.findClass(targetClass))
+                    for (const std::string& l : stored(targetClass, member, depth)) add(last, {l + by});
+                return true;
+            }
+            if (name.rfind("set", 0) == 0 && result_ && A.findClass(targetClass)) {  // Field.set(obj, value)
+                add(result_->intoFields[targetClass + "->" + member], labelsOf(2));
+                return true;
+            }
+        }
+        return false;
+    }
+
     void call(const DexFile& dex, const dalvik::Insn& in, const std::string& sig, const std::vector<uint32_t>& regs, State& st, Labels& last,
               int depth) {
         const uint8_t op = in.opcode;
@@ -674,20 +785,14 @@ private:
         const bool returnsValue = proto.back() != 'V';
         last.clear();
         lastObject_ = 0;
+        lastReflect_.clear();
 
         // Platform sources.
-        static const std::pair<const char*, const char*> sources[] = {
-            {";->getDeviceId(", "the device id"},    {";->getImei(", "the IMEI"},
-            {";->getSubscriberId(", "the IMSI"},     {";->getSimSerialNumber(", "the SIM serial number"},
-            {";->getLine1Number(", "the phone number"}, {";->getLatitude(", "the location latitude"},
-            {";->getLongitude(", "the location longitude"}, {";->getAccounts(", "the device accounts"},
-            {";->getAccountsByType(", "the device accounts"}, {"Landroid/webkit/CookieManager;->getCookie(", "cookies"},
-            {"Landroid/content/ClipboardManager;->getPrimaryClip(", "the clipboard"}};
-        for (const auto& [pattern, what] : sources)
-            if (sig.find(pattern) != std::string::npos) {
-                last.insert(what);
-                return;
-            }
+        if (const char* what = sourceOf(sig)) {
+            last.insert(what);
+            return;
+        }
+        if (reflection(cls, name, regs, st, last, depth)) return;
         // Values looked up by a telling key: preferences, intent extras, bundles, JSON, maps.
         if (returnsValue && !isStatic && regs.size() >= 2 && (name.rfind("get", 0) == 0 || name.rfind("opt", 0) == 0)) {
             const std::string key = textOf(1);
@@ -704,6 +809,17 @@ private:
         const bool app = A.findClass(cls) != nullptr;
         if (app) {
             const auto defs = A.findMethodDefs(cls, name, proto);
+            // A native method: what its implementation hands back (an argument, a string it builds).
+            for (const auto& d : defs)
+                if (!d.method.codeOff && (d.method.accessFlags & 0x100) && natives_) {
+                    const ApkAnalysis::NativeFacts facts = natives_(cls, name, proto, isStatic);
+                    if (!facts.found) break;
+                    for (int k : facts.returned)
+                        if (k >= 0 && static_cast<size_t>(k) < regs.size()) add(last, labelsOf(regs[static_cast<size_t>(k)]));
+                    for (const std::string& c : facts.constants)
+                        if (!sensitive(name).empty() || secretLike(c)) last.insert("\"" + c + "\", returned by native " + facts.implementation);
+                    return;
+                }
             // A summary's labels in the caller's terms: an argument passed through becomes what the caller passed.
             const auto resolve = [&](const Labels& labels) {
                 Labels out;
@@ -751,6 +867,8 @@ private:
 
     const ApkAnalysis& A;
     const ApkAnalysis::Classifier& classify_;
+    const ApkAnalysis::NativeOracle& natives_;
+    std::string lastReflect_;  // the reflection handle the pending move-result receives
     std::map<std::pair<uint16_t, uint32_t>, Summary> summaries_;
     std::map<std::string, Labels> fields_;  // stored(): field -> what the app puts there
     Result* result_ = nullptr;              // the run in progress
@@ -760,8 +878,8 @@ private:
 
 }  // namespace
 
-void ApkAnalysis::traceLogs(std::vector<LogSite>& sites, const Classifier& classify) const {
-    Taint taint(*this, classify);
+void ApkAnalysis::traceLogs(std::vector<LogSite>& sites, const Classifier& classify, const NativeOracle& natives) const {
+    Taint taint(*this, classify, natives);
     // Message positions of the log calls: Log.x(tag, message[, throwable]); print(ln)(message) after the stream.
     const auto isLog = [](const std::string& callee) {
         return callee.rfind("Landroid/util/Log;->", 0) == 0 || callee.rfind("Ljava/io/PrintStream;->print", 0) == 0;
@@ -791,6 +909,49 @@ void ApkAnalysis::traceLogs(std::vector<LogSite>& sites, const Classifier& class
             }
             std::sort(site.flows.begin(), site.flows.end());
             site.flows.erase(std::unique(site.flows.begin(), site.flows.end()), site.flows.end());
+        }
+    }
+
+    // Native code that logs what Java hands it: each call that passes followed data becomes a log site of its own.
+    if (!natives) return;
+    size_t looked = 0;
+    for (const ClassEntry& c : classes()) {
+        const std::string cls(classDescriptor(c));
+        for (const MethodDef& m : methodsOf(c)) {
+            if (!(m.method.accessFlags & 0x100) || ++looked > 2000) continue;  // ACC_NATIVE
+            const DexFile& dex = *dexes_[m.dex];
+            const std::string name(dex.methodName(m.method.methodIdx));
+            const std::string proto = dex.protoDescriptor(dex.methodProto(m.method.methodIdx));
+            const NativeFacts facts = natives(cls, name, proto, (m.method.accessFlags & 0x8) != 0);
+            if (!facts.found || facts.logged.empty()) continue;
+            const std::string callee = methodSignature(m);
+            size_t callers = 0;
+            for (const XrefHit& hit : callersOf(cls, name, proto, 40)) {
+                MethodDef caller;
+                if (++callers > 20 || !taint.defOf(hit.from.dex, hit.from.method, caller)) continue;
+                const Taint::Result r = taint.run(
+                    caller, [&](uint32_t pc, const std::string&) { return pc == hit.from.pc ? facts.logged : std::vector<int>(); }, 0);
+                const auto at = r.arguments.find(hit.from.pc);
+                if (at == r.arguments.end()) continue;
+                LogSite site;
+                site.ref = hit.from;
+                site.method = methodSignature(hit.from);
+                site.callee = callee;
+                site.traced = true;
+                const std::string suffix = ", logged in native code by " + facts.implementation;
+                for (const std::string& label : at->second) {
+                    if (label.empty()) continue;
+                    if (label[0] != Taint::kParameter[0]) site.flows.push_back(label + suffix);
+                    else
+                        for (const std::string& l : taint.fromCallers(site.method, std::atoi(label.c_str() + 1),
+                                                                      [&](const std::string& from) { return ", passed in by " + from + suffix; }, 0))
+                            site.flows.push_back(l);
+                }
+                if (site.flows.empty()) continue;
+                std::sort(site.flows.begin(), site.flows.end());
+                site.flows.erase(std::unique(site.flows.begin(), site.flows.end()), site.flows.end());
+                sites.push_back(std::move(site));
+            }
         }
     }
 }

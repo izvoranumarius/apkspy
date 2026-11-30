@@ -1,0 +1,162 @@
+"""Writes tests/jni_fixture.inc: a minimal AArch64 shared library for the JNI log-tracing test, assembled here by hand
+(no NDK needed). It implements the two natives of tests/emu_fixture/UiFix.java:
+
+    void   Java_UiFix_secretLog(JNIEnv* env, jclass, jstring s)
+               const char* c = (*env)->GetStringUTFChars(env, s, 0);
+               __android_log_print(3, "native", "%s", c);
+    jstring Java_UiFix_nativeKey(JNIEnv* env, jclass)
+               return (*env)->NewStringUTF(env, "demoKey0123456789abcd");
+
+and a stand-in __android_log_print (a bare ret) so the call has a name.
+
+    python tests/jni_fixture/make.py
+"""
+import os
+import struct
+
+here = os.path.dirname(os.path.abspath(__file__))
+
+TEXT = 0x200      # file offset == virtual address
+RODATA = 0x300
+
+
+def adr(rd, pc, target):
+    off = target - pc
+    return 0x10000000 | ((off & 3) << 29) | (((off >> 2) & 0x7FFFF) << 5) | rd
+
+
+def bl(pc, target):
+    return 0x94000000 | (((target - pc) >> 2) & 0x3FFFFFF)
+
+
+def ldr_imm(rt, rn, offset):  # ldr xt, [xn, #offset]
+    return 0xF9400000 | ((offset // 8) << 10) | (rn << 5) | rt
+
+
+rodata = {}
+blob = b""
+for name, text in (("tag", "native"), ("fmt", "%s"), ("key", "demoKey0123456789abcd")):
+    rodata[name] = RODATA + len(blob)
+    blob += text.encode() + b"\0"
+
+code = []
+symbols = []
+
+
+def function(name, words_of):
+    start = TEXT + 4 * len(code)
+    words = words_of(start)
+    code.extend(words)
+    symbols.append((name, start, 4 * len(words)))
+
+
+log_print = TEXT  # placed first
+
+
+function("__android_log_print", lambda pc: [0xD65F03C0])  # ret
+
+
+def secret_log(pc):
+    w = [
+        0xA9BF7BFD,                    # stp x29, x30, [sp, #-16]!
+        0x910003FD,                    # mov x29, sp
+        ldr_imm(8, 0, 0),              # ldr x8, [x0]
+        ldr_imm(8, 8, 169 * 8),        # ldr x8, [x8, #0x548]: GetStringUTFChars
+        0xAA0203E1,                    # mov x1, x2
+        0xAA1F03E2,                    # mov x2, xzr
+        0xD63F0100,                    # blr x8
+        0xAA0003E3,                    # mov x3, x0
+        0x52800060,                    # mov w0, #3
+    ]
+    w.append(adr(1, pc + 4 * len(w), rodata["tag"]))
+    w.append(adr(2, pc + 4 * len(w), rodata["fmt"]))
+    w.append(bl(pc + 4 * len(w), log_print))
+    w += [0xA8C17BFD, 0xD65F03C0]       # ldp x29, x30, [sp], #16 ; ret
+    return w
+
+
+def native_key(pc):
+    w = [ldr_imm(8, 0, 0), ldr_imm(8, 8, 167 * 8)]  # NewStringUTF
+    w.append(adr(1, pc + 4 * len(w), rodata["key"]))
+    w.append(0xD61F0100)               # br x8
+    return w
+
+
+function("Java_UiFix_secretLog", secret_log)
+function("Java_UiFix_nativeKey", native_key)
+
+text = b"".join(struct.pack("<I", x) for x in code)
+assert TEXT + len(text) <= RODATA
+
+# String tables and symbols (the same list in .symtab and .dynsym).
+strtab = b"\0"
+name_at = {}
+for name, _, _ in symbols:
+    name_at[name] = len(strtab)
+    strtab += name.encode() + b"\0"
+sym = b"\0" * 24
+for name, value, size in symbols:
+    sym += struct.pack("<IBBHQQ", name_at[name], 0x12, 0, 1, value, size)  # GLOBAL FUNC in section 1 (.text)
+shstr = b"\0"
+sec_names = {}
+for n in (".text", ".rodata", ".dynsym", ".dynstr", ".symtab", ".strtab", ".shstrtab"):
+    sec_names[n] = len(shstr)
+    shstr += n.encode() + b"\0"
+
+image = bytearray(RODATA + len(blob))
+image[TEXT:TEXT + len(text)] = text
+image[RODATA:RODATA + len(blob)] = blob
+
+
+def place(data, align=8):
+    global image
+    while len(image) % align:
+        image.append(0)
+    at = len(image)
+    image += data
+    return at
+
+
+dynsym_at = place(sym)
+dynstr_at = place(strtab, 1)
+symtab_at = place(sym)
+strtab_at = place(strtab, 1)
+shstr_at = place(shstr, 1)
+while len(image) % 8:
+    image.append(0)
+shoff = len(image)
+
+
+def section(name, kind, flags, addr, off, size, link=0, info=0, align=1, entsize=0):
+    return struct.pack("<IIQQQQIIQQ", sec_names.get(name, 0) if name else 0, kind, flags, addr, off, size, link, info, align, entsize)
+
+
+sections = [
+    section(None, 0, 0, 0, 0, 0),
+    section(".text", 1, 6, TEXT, TEXT, len(text), align=4),
+    section(".rodata", 1, 2, RODATA, RODATA, len(blob), align=1),
+    section(".dynsym", 11, 2, dynsym_at, dynsym_at, len(sym), link=4, info=1, align=8, entsize=24),
+    section(".dynstr", 3, 2, dynstr_at, dynstr_at, len(strtab)),
+    section(".symtab", 2, 0, 0, symtab_at, len(sym), link=6, info=1, align=8, entsize=24),
+    section(".strtab", 3, 0, 0, strtab_at, len(strtab)),
+    section(".shstrtab", 3, 0, 0, shstr_at, len(shstr)),
+]
+image += b"".join(sections)
+total = len(image)
+# ELF header and one PT_LOAD covering everything (read + execute).
+header = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\0" * 8
+header += struct.pack("<HHIQQQIHHHHHH", 3, 183, 1, 0, 64, shoff, 0, 64, 56, 1, 64, len(sections), 7)
+phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)
+image[0:64] = header
+image[64:64 + 56] = phdr
+
+lines = ["// Generated by tests/jni_fixture/make.py: a hand-assembled AArch64 library with the natives of UiFix.java.",
+         "static const unsigned char kJniFixtureSo[] = {"]
+lines += ["    " + ",".join(str(b) for b in image[i:i + 24]) + "," for i in range(0, total, 24)]
+lines.append("};")
+with open(os.path.join(here, "..", "jni_fixture.inc"), "w", encoding="utf-8", newline="\r\n") as f:
+    f.write("\n".join(lines) + "\n")
+with open(os.path.join(here, "words.txt"), "w") as f:  # for checking the encodings against LLVM
+    for x in code:
+        f.write("a64 " + struct.pack("<I", x).hex() + "\n")
+print("jni_fixture.inc written: %d bytes, %d instructions" % (total, len(code)))

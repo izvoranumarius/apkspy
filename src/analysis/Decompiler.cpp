@@ -712,20 +712,139 @@ struct StringSwitchPass {
     // A number written out, or a register that holds one.
     bool valueOf(const std::string& text, int64_t& out) const { return numeric(text, out) || constValue(text, out); }
 
-    // The number register `reg` holds on entry to block `b`: its last assignment, found by walking back
-    // through blocks that have a single predecessor.
-    bool reachingConst(int b, int reg, int64_t& out) const {
-        for (int steps = 0; steps < 16; ++steps) {
-            const Block& bb = fn.blocks[static_cast<size_t>(b)];
-            for (size_t i = bb.stmts.size(); i-- > 0;) {
-                const Stmt& st = bb.stmts[i];
-                if (st.removed || st.def != reg) continue;
-                return valueOf(render(st.rhs), out);
+    // The register an expression is, when it is nothing but one register.
+    static int soleReg(const std::string& raw) {
+        PhRef r;
+        if (!nextPh(raw, 0, r) || r.begin != 0 || r.end != raw.size()) return -1;
+        return r.id;
+    }
+    static bool quotedLiteral(const std::string& s) {
+        if (s.size() < 2 || s.front() != '"' || s.back() != '"') return false;
+        for (size_t i = 1; i + 1 < s.size(); ++i) {  // one string: no unescaped quote inside
+            if (s[i] == '\\') ++i;
+            else if (s[i] == '"') return false;
+        }
+        return true;
+    }
+
+    // Every definition of `reg` that reaches statement `end` of block `b` (as block, statement), along all paths.
+    // False when a path reaches a root or a call clobbers it. A definition folded away (removed) cannot reach a point
+    // that reads the register, as folding requires the register to be dead after its single use.
+    bool reachingDefs(int b, size_t end, int reg, std::vector<std::pair<int, size_t>>& defs) const {
+        std::vector<char> seen(fn.blocks.size(), 0);
+        std::vector<std::pair<int, size_t>> work = {{b, end}};
+        bool first = true;
+        int visits = 0;
+        while (!work.empty()) {
+            const auto [x, e] = work.back();
+            work.pop_back();
+            if (!first) {
+                if (seen[static_cast<size_t>(x)]) continue;
+                seen[static_cast<size_t>(x)] = 1;
             }
-            if (preds[static_cast<size_t>(b)].size() != 1) return false;
-            b = preds[static_cast<size_t>(b)][0];
+            first = false;
+            if (++visits > 256) return false;
+            const Block& bb = fn.blocks[static_cast<size_t>(x)];
+            bool found = false;
+            for (size_t i = std::min(e, bb.stmts.size()); i-- > 0;) {
+                const Stmt& st = bb.stmts[i];
+                if (st.removed) continue;
+                if (st.def == reg) {
+                    defs.push_back({x, i});
+                    found = true;
+                    break;
+                }
+                if (clobbers(st, reg)) return false;
+            }
+            if (found) continue;
+            const auto& pr = preds[static_cast<size_t>(x)];
+            if (x == fn.roots.front()) {
+                defs.push_back({-1, 0});  // the value on entry (a parameter)
+            } else {
+                if (std::find(fn.roots.begin(), fn.roots.end(), x) != fn.roots.end()) return false;
+                if (pr.empty()) return false;
+            }
+            for (int p : pr) work.push_back({p, SIZE_MAX});
+        }
+        std::sort(defs.begin(), defs.end());
+        defs.erase(std::unique(defs.begin(), defs.end()), defs.end());
+        return !defs.empty();
+    }
+    // Whether `r1` at (b1, e1) and `r2` at (b2, e2) hold the same value: the same definitions reach both, or one is
+    // a register copy of the other (D8 keeps "v1 = arg0" and tests the copy).
+    bool sameValue(int b1, size_t e1, int r1, int b2, size_t e2, int r2, int depth = 0) const {
+        std::vector<std::pair<int, size_t>> d1, d2;
+        if (r1 < 0 || r2 < 0 || !reachingDefs(b1, e1, r1, d1) || !reachingDefs(b2, e2, r2, d2)) return false;
+        if (r1 == r2 && d1 == d2) return true;
+        if (depth > 3) return false;
+        if (d1.size() == 1 && d1[0].first >= 0) {
+            const Stmt& st = fn.blocks[static_cast<size_t>(d1[0].first)].stmts[d1[0].second];
+            if (sameValue(d1[0].first, d1[0].second, soleReg(st.rhs), b2, e2, r2, depth + 1)) return true;
+        }
+        if (d2.size() == 1 && d2[0].first >= 0) {
+            const Stmt& st = fn.blocks[static_cast<size_t>(d2[0].first)].stmts[d2[0].second];
+            if (sameValue(b1, e1, r1, d2[0].first, d2[0].second, soleReg(st.rhs), depth + 1)) return true;
         }
         return false;
+    }
+    // The number `reg` holds at statement `end` of block `b`: every reaching definition agrees on it.
+    bool reachingNumber(int b, size_t end, int reg, int64_t& out, int depth = 0) const {
+        std::vector<std::pair<int, size_t>> defs;
+        if (depth > 4 || !reachingDefs(b, end, reg, defs)) return false;
+        bool have = false;
+        for (const auto& [x, i] : defs) {
+            if (x < 0) return false;
+            const Stmt& st = fn.blocks[static_cast<size_t>(x)].stmts[i];
+            int64_t v = 0;
+            const int src = soleReg(st.rhs);
+            if (!numeric(render(st.rhs), v) && !(src >= 0 && reachingNumber(x, i, src, v, depth + 1))) return false;
+            if (have && v != out) return false;
+            out = v;
+            have = true;
+        }
+        return have;
+    }
+    // The string literal (quoted) `reg` holds at statement `end` of block `b`.
+    bool reachingLiteral(int b, size_t end, int reg, std::string& out, int depth = 0) const {
+        std::vector<std::pair<int, size_t>> defs;
+        if (depth > 4 || !reachingDefs(b, end, reg, defs)) return false;
+        bool have = false;
+        for (const auto& [x, i] : defs) {
+            if (x < 0) return false;
+            const Stmt& st = fn.blocks[static_cast<size_t>(x)].stmts[i];
+            std::string v = render(st.rhs);
+            const int src = soleReg(st.rhs);
+            if (!quotedLiteral(v) && !(src >= 0 && reachingLiteral(x, i, src, v, depth + 1))) return false;
+            if (have && v != out) return false;
+            out = v;
+            have = true;
+        }
+        return have;
+    }
+    // A number written out, a register assigned once, or a register whose reaching definitions all give one number.
+    bool valueIn(int b, size_t end, const std::string& raw, int64_t& out) const {
+        if (valueOf(render(raw), out)) return true;
+        const int reg = soleReg(raw);
+        return reg >= 0 && reachingNumber(b, end, reg, out);
+    }
+    static size_t indexOf(const Block& bb, const Stmt* st) { return static_cast<size_t>(st - bb.stmts.data()); }
+
+    // The exception handlers of the hash switch: the blocks rebuilt with it must be in the same try region
+    // (they hold no statements, so nothing in them throws; the region stays on the head).
+    std::vector<int> regionExc;
+    // A block that cannot throw (nothing but constants and register copies) may sit outside it.
+    bool sameRegion(const Block& b) const {
+        if (b.exc == regionExc) return true;
+        for (const Stmt& st : b.stmts)
+            if (!st.removed && !st.constant && st.moveFrom < 0 && soleReg(st.rhs) < 0) return false;
+        return true;
+    }
+
+    // A branch's condition when it is one test (mergeConditions keeps && / || chains in term.cond).
+    static const std::string& leafText(const Block& b) {
+        const CondTree* c = &b.term.cond;
+        while (c->op != 0 && !c->kids.empty()) c = &c->kids.front();
+        return c->op == 0 && !c->leaf.empty() ? c->leaf : b.term.text;
     }
 
     int liveStmts(const Block& b) const {
@@ -736,7 +855,7 @@ struct StringSwitchPass {
     // A block that only jumps on (a compiler's goto trampoline).
     bool trampoline(int b) const {
         const Block& bb = fn.blocks[static_cast<size_t>(b)];
-        return liveStmts(bb) == 0 && bb.term.kind == TermKind::Fall && bb.succ.size() == 1 && bb.notes.empty() && bb.exc.empty();
+        return liveStmts(bb) == 0 && bb.term.kind == TermKind::Fall && bb.succ.size() == 1 && bb.notes.empty() && sameRegion(bb);
     }
     int skipTrampolines(int b, std::vector<int>& visited) const {
         for (int hops = 0; hops < 8 && trampoline(b); ++hops) {
@@ -749,27 +868,69 @@ struct StringSwitchPass {
     // "<subject>.equals(\"lit\")", possibly negated, as the condition of a block.
     struct Equals {
         std::string subject, literal;
+        int subjectReg = -1;  // the subject, when it is one register
+        size_t at = 0;        // the statement position the test reads its registers at
+        int branch = -1;      // the block holding the branch, when the call's block falls into it
         int match = -1, noMatch = -1;
     };
     bool parseEquals(int b, Equals& out) const {
         const Block& bb = fn.blocks[static_cast<size_t>(b)];
-        if (bb.term.kind != TermKind::Cond || bb.succ.size() != 2 || liveStmts(bb) != 0 || !bb.notes.empty() || !bb.exc.empty()) return false;
-        std::string a, op, rhs;
-        splitCond(bb.term.text, a, op, rhs);
-        if (op != "?" && op != "!") return false;
-        const std::string shown = render(a);
-        const size_t at = shown.find(".equals(\"");
-        if (at == std::string::npos || shown.compare(shown.size() - 1, 1, ")") != 0) return false;
-        out.subject = shown.substr(0, at);
-        out.literal = shown.substr(at + 8, shown.size() - (at + 8) - 1);  // the quoted literal
-        if (out.literal.size() < 2 || out.literal.front() != '"' || out.literal.back() != '"') return false;
-        // The literal must be one string: no unescaped quote inside.
-        for (size_t i = 1; i + 1 < out.literal.size(); ++i) {
-            if (out.literal[i] == '\\') ++i;
-            else if (out.literal[i] == '"') return false;
+        // The call and the branch may be two blocks (a try region ending between them).
+        const Block* tb = &bb;
+        out.branch = -1;
+        if (bb.term.kind == TermKind::Fall && bb.succ.size() == 1 && liveStmts(bb) == 1) {
+            const int nx = bb.succ[0];
+            const Block& N = fn.blocks[static_cast<size_t>(nx)];
+            if (nx == b || preds[static_cast<size_t>(nx)].size() != 1 || N.term.kind != TermKind::Cond || liveStmts(N) != 0) return false;
+            tb = &N;
+            out.branch = nx;
         }
-        out.match = op == "?" ? bb.succ[0] : bb.succ[1];
-        out.noMatch = op == "?" ? bb.succ[1] : bb.succ[0];
+        if (tb->term.kind != TermKind::Cond || tb->succ.size() != 2 || !bb.notes.empty() || !tb->notes.empty() || !sameRegion(bb) || !sameRegion(*tb))
+            return false;
+        if (tb->term.cond.op != 0) return false;  // merged with another test
+        std::string a, op, rhs;
+        splitCond(leafText(*tb), a, op, rhs);
+        out.at = bb.stmts.size();
+        if (liveStmts(bb) == 1) {
+            // The result kept in a register (D8 reuses the subject's own): "r = s.equals(..)", then "if (r != 0)".
+            // Both ways on must overwrite r before reading it, as the block goes away with the switch.
+            const Stmt* st = nullptr;
+            for (const Stmt& x : bb.stmts)
+                if (!x.removed) st = &x;
+            if (!st || st->def < 0 || soleReg(a) != st->def) return false;
+            if (op == "!=" || op == "==") {
+                if (render(rhs) != "0") return false;
+                op = op == "!=" ? "?" : "!";
+            }
+            for (int sc : tb->succ) {
+                const Stmt* first = nullptr;
+                for (const Stmt& x : fn.blocks[static_cast<size_t>(sc)].stmts)
+                    if (!x.removed) {
+                        first = &x;
+                        break;
+                    }
+                if (!first || first->def != st->def || countUses(first->rhs, st->def) != 0) return false;
+            }
+            out.at = indexOf(bb, st);
+            a = st->rhs;
+        } else if (liveStmts(bb) != 0) {
+            return false;
+        }
+        if (op != "?" && op != "!") return false;
+        // "<subject>.equals(<literal>)", the literal written out or held in a register (D8 hoists the case strings
+        // into registers when it reuses them).
+        const size_t at = a.find(".equals(");
+        if (at == std::string::npos || a.empty() || a.back() != ')') return false;
+        const std::string arg = a.substr(at + 8, a.size() - (at + 8) - 1);
+        out.subject = render(a.substr(0, at));
+        out.subjectReg = soleReg(a.substr(0, at));
+        out.literal = render(arg);
+        if (!quotedLiteral(out.literal)) {
+            const int reg = soleReg(arg);
+            if (reg < 0 || !reachingLiteral(b, out.at, reg, out.literal)) return false;
+        }
+        out.match = op == "?" ? tb->succ[0] : tb->succ[1];
+        out.noMatch = op == "?" ? tb->succ[1] : tb->succ[0];
         return true;
     }
 
@@ -796,6 +957,13 @@ struct StringSwitchPass {
                 if (sc >= 0 && static_cast<size_t>(sc) < fn.blocks.size()) preds[static_cast<size_t>(sc)].push_back(static_cast<int>(i));
     }
 
+    // The test at block `b` is on the string the head hashes (itself, or a copy of it).
+    bool sameSubject(int b, const Equals& eq, int h, const Collected& c) const {
+        if (eq.subject + ".hashCode()" == c.value) return true;
+        return sameValue(b, eq.at, eq.subjectReg, h, fn.blocks[static_cast<size_t>(h)].stmts.size(),
+                         soleReg(c.subjectRaw));
+    }
+
     bool collect(int h, Collected& c) {
         const Block& H = fn.blocks[static_cast<size_t>(h)];
         if (H.term.kind != TermKind::Switch || H.term.cases.empty() || !H.term.caseLabels.empty()) return false;
@@ -811,16 +979,17 @@ struct StringSwitchPass {
             int cur = target;
             for (int step = 0; step < 16; ++step) {
                 Equals eq;
-                if (!parseEquals(cur, eq) || eq.subject != subject) return false;
+                if (!parseEquals(cur, eq) || !sameSubject(cur, eq, h, c)) return false;
                 if (step > 0 && preds[static_cast<size_t>(cur)].size() != 1) return false;
                 c.chain.insert(cur);
+                if (eq.branch >= 0) c.chain.insert(eq.branch);
                 c.matches.push_back({eq.literal, eq.match});
-                c.testOf.push_back(cur);
+                c.testOf.push_back(eq.branch >= 0 ? eq.branch : cur);
                 std::vector<int> hops;
                 const int next = skipTrampolines(eq.noMatch, hops);
                 // A further test on the same subject continues a hash-collision chain.
                 Equals follow;
-                if (parseEquals(next, follow) && follow.subject == subject && preds[static_cast<size_t>(next)].size() == 1) {
+                if (parseEquals(next, follow) && sameSubject(next, follow, h, c) && preds[static_cast<size_t>(next)].size() == 1) {
                     for (int t : hops) c.chain.insert(t);
                     cur = next;
                     continue;
@@ -841,6 +1010,7 @@ struct StringSwitchPass {
 
     bool tryBlock(int h) {
         computePreds();
+        regionExc = fn.blocks[static_cast<size_t>(h)].exc;
         Collected c;
         if (!collect(h, c)) return false;
         return tryIndexed(h, c) || tryDirect(h, c);
@@ -882,28 +1052,87 @@ struct StringSwitchPass {
         }
     }
 
+    // The dispatch over the index: a switch, or the chain of "idx == k" tests R8 turns a small switch into.
+    struct Dispatch {
+        std::vector<std::pair<int64_t, int>> keys;  // index value -> body, the first test of a value wins
+        int defaultTarget = -1;
+        std::set<int> blocks;  // the blocks that make up the dispatch
+    };
+    bool dispatchOf(int s2, int idxReg, const std::string& idxName, Dispatch& d) const {
+        const Block& S2 = fn.blocks[static_cast<size_t>(s2)];
+        if (S2.term.kind == TermKind::Switch) {
+            if (liveStmts(S2) != 0 || !S2.notes.empty() || !sameRegion(S2) || !S2.term.caseLabels.empty()) return false;
+            if (render(S2.term.text) != idxName || S2.succ.empty()) return false;
+            for (const auto& [keys, t] : S2.term.cases)
+                for (int64_t k : keys) d.keys.push_back({k, t});
+            d.defaultTarget = S2.succ[0];
+            d.blocks.insert(s2);
+            return true;
+        }
+        int cur = s2;
+        for (int step = 0; step < 32; ++step) {
+            const Block& B = fn.blocks[static_cast<size_t>(cur)];
+            if (B.term.kind != TermKind::Cond || B.succ.size() != 2 || liveStmts(B) != 0 || !B.notes.empty() || !sameRegion(B)) break;
+            if (step > 0 && preds[static_cast<size_t>(cur)].size() != 1) break;
+            // One test "idx == k" / "idx != k", or tests merged into "idx != a && idx != b" / "idx == a || idx == b".
+            const CondTree& tree = B.term.cond;
+            std::vector<std::string> leaves;
+            if (tree.op == 0) leaves.push_back(leafText(B));
+            for (const CondTree& kid : tree.kids) {
+                if (kid.op != 0) break;
+                leaves.push_back(kid.leaf);
+            }
+            if (leaves.empty() || (tree.op != 0 && leaves.size() != tree.kids.size())) break;
+            std::vector<int64_t> values;
+            std::string want = tree.op == '&' ? "!=" : tree.op == '|' ? "==" : "";
+            for (const std::string& leaf : leaves) {
+                std::string a, op, rhs;
+                splitCond(leaf, a, op, rhs);
+                if ((op != "==" && op != "!=") || (!want.empty() && op != want)) break;
+                want = op;
+                int64_t k = 0;
+                if (soleReg(a) != idxReg || !valueIn(cur, B.stmts.size(), rhs, k)) break;
+                values.push_back(k);
+            }
+            if (values.size() != leaves.size()) break;
+            const int eq = want == "==" ? B.succ[0] : B.succ[1];
+            const int ne = want == "==" ? B.succ[1] : B.succ[0];
+            for (int64_t k : values)
+                if (std::none_of(d.keys.begin(), d.keys.end(), [&](const auto& p) { return p.first == k; })) d.keys.push_back({k, eq});
+            d.blocks.insert(cur);
+            cur = ne;
+        }
+        if (d.blocks.empty() || d.blocks.count(cur)) return false;
+        d.defaultTarget = cur;
+        return true;
+    }
+
     // --- indexed: equals -> "idx = k" -> switch (idx) { bodies } -----------------------------
     bool tryIndexed(int h, const Collected& c) {
-        Block& H = fn.blocks[static_cast<size_t>(h)];
+        const Block& H = fn.blocks[static_cast<size_t>(h)];
         std::set<int> chain = c.chain;
-        // Every match block sets the index register to a constant and continues to the index switch.
+        // Every match block sets the index register to a constant and continues to the index dispatch.
         int idxReg = -1, s2 = -1;
         std::string idxName;
         std::vector<std::pair<std::string, int64_t>> indexed;  // literal -> index value
-        std::vector<std::pair<std::string, int>> straight;  // matches that jump into the index switch itself
-        for (const auto& [literal, mb] : c.matches) {
+        std::vector<std::pair<std::string, int>> straight;     // matches that enter the dispatch itself: literal -> test
+        for (size_t i = 0; i < c.matches.size(); ++i) {
+            const auto& [literal, mb] = c.matches[i];
             const Block& M = fn.blocks[static_cast<size_t>(mb)];
-            if (M.term.kind == TermKind::Switch) {  // the index already holds this case's value
-                straight.push_back({literal, mb});
+            if (M.term.kind == TermKind::Switch || (M.term.kind == TermKind::Cond && liveStmts(M) == 0)) {  // the index already holds this case's value
+                straight.push_back({literal, c.testOf[i]});
+                if (s2 >= 0 && s2 != mb) return false;
+                s2 = mb;
                 continue;
             }
-            if (M.term.kind != TermKind::Fall || M.succ.size() != 1 || !M.notes.empty() || !M.exc.empty() || liveStmts(M) != 1) return false;
+            if (M.term.kind != TermKind::Fall || M.succ.size() != 1 || !M.notes.empty() || !sameRegion(M) || liveStmts(M) != 1) return false;
             const Stmt* set = nullptr;
             for (const Stmt& st : M.stmts)
                 if (!st.removed) set = &st;
             int64_t k = 0;
-            if (!set || set->def < 0 || !valueOf(render(set->rhs), k)) return false;
-            if (idxReg >= 0 && (idxReg != set->def || s2 != M.succ[0])) return false;
+            if (!set || set->def < 0 || !valueIn(mb, indexOf(M, set), set->rhs, k)) return false;
+            if (idxReg >= 0 && idxReg != set->def) return false;
+            if (s2 >= 0 && s2 != M.succ[0]) return false;
             idxReg = set->def;
             idxName = set->defName;
             s2 = M.succ[0];
@@ -911,9 +1140,21 @@ struct StringSwitchPass {
             chain.insert(mb);
         }
         if (s2 < 0 || chain.count(s2)) return false;
-        for (const auto& [literal, mb] : straight) {
+        if (idxReg < 0) {  // every match enters the dispatch directly: the index is what it tests
+            const Block& S2 = fn.blocks[static_cast<size_t>(s2)];
+            std::string a, op, rhs;
+            if (S2.term.kind == TermKind::Switch) {
+                idxReg = soleReg(S2.term.text);
+            } else {
+                splitCond(leafText(S2), a, op, rhs);
+                idxReg = soleReg(a);
+            }
+            if (idxReg < 0) return false;
+            idxName = render(S2.term.kind == TermKind::Switch ? S2.term.text : a);
+        }
+        for (const auto& [literal, test] : straight) {
             int64_t k = 0;
-            if (mb != s2 || !reachingConst(h, idxReg, k)) return false;
+            if (!reachingNumber(test, fn.blocks[static_cast<size_t>(test)].stmts.size(), idxReg, k)) return false;
             indexed.push_back({literal, k});
         }
 
@@ -923,53 +1164,53 @@ struct StringSwitchPass {
         if (c.noMatch == s2) {
             // javac form: the index was initialised in the head, before the hash switch.
             for (const Stmt& st : H.stmts)
-                if (!st.removed && st.def == idxReg && valueOf(render(st.rhs), noMatchValue)) haveNoMatch = true;
+                if (!st.removed && st.def == idxReg && valueIn(h, indexOf(H, &st), st.rhs, noMatchValue)) haveNoMatch = true;
+            if (!haveNoMatch) haveNoMatch = reachingNumber(h, H.stmts.size(), idxReg, noMatchValue);
         } else {
             const Block& D = fn.blocks[static_cast<size_t>(c.noMatch)];
-            if (D.term.kind != TermKind::Fall || D.succ.size() != 1 || D.succ[0] != s2 || liveStmts(D) != 1 || !D.notes.empty() || !D.exc.empty())
+            if (D.term.kind != TermKind::Fall || D.succ.size() != 1 || D.succ[0] != s2 || liveStmts(D) != 1 || !D.notes.empty() || !sameRegion(D))
                 return false;
             const Stmt* set = nullptr;
             for (const Stmt& st : D.stmts)
                 if (!st.removed) set = &st;
             if (!set || set->def != idxReg) return false;
-            haveNoMatch = valueOf(render(set->rhs), noMatchValue);
+            haveNoMatch = valueIn(c.noMatch, indexOf(D, set), set->rhs, noMatchValue);
             chain.insert(c.noMatch);
         }
         if (!haveNoMatch) return false;
 
-        // The index switch: only the switch, nothing else, and nothing but this chain enters it.
-        const Block& S2 = fn.blocks[static_cast<size_t>(s2)];
-        if (S2.term.kind != TermKind::Switch || liveStmts(S2) != 0 || !S2.notes.empty() || !S2.exc.empty() || !S2.term.caseLabels.empty()) return false;
-        if (render(S2.term.text) != idxName) return false;
+        // The index dispatch: nothing else, and nothing but this chain enters it.
+        Dispatch d;
+        if (!dispatchOf(s2, idxReg, idxName, d)) return false;
         for (int p : preds[static_cast<size_t>(s2)])
             if (!chain.count(p)) return false;
         for (int b : chain)  // nothing else may jump into the chain either
             for (int p : preds[static_cast<size_t>(b)])
                 if (p != h && !chain.count(p)) return false;
-        for (const auto& [keys, t] : S2.term.cases) {
+        for (const auto& [k, t] : d.keys) {
             (void)t;
-            for (int64_t k : keys)
-                if (k == noMatchValue) return false;  // the "no match" index would hit a case
+            if (k == noMatchValue) return false;  // the "no match" index would hit a case
         }
 
-        // The index value must not be read after the switch (it is about to disappear).
+        // The index value must not be read after the dispatch (it is about to disappear).
         const Liveness lv = liveness(fn);
-        std::vector<int> bodies = {S2.succ.empty() ? -1 : S2.succ[0]};
-        for (const auto& [keys, t] : S2.term.cases) {
-            (void)keys;
+        std::vector<int> bodies = {d.defaultTarget};
+        for (const auto& [k, t] : d.keys) {
+            (void)k;
             bodies.push_back(t);
         }
         for (int t : bodies)
-            if (t >= 0 && lv.in[static_cast<size_t>(t)].test(idxReg)) return false;
+            if (t < 0 || d.blocks.count(t) || chain.count(t) || lv.in[static_cast<size_t>(t)].test(idxReg)) return false;
 
-        // Literal -> target: the index switch's case for that index, else its default.
-        const int defaultTarget = S2.succ.empty() ? -1 : S2.succ[0];
-        if (defaultTarget < 0) return false;
+        // Literal -> target: the dispatch's case for that index, else its default.
         std::vector<Group> groups;
         for (const auto& [literal, k] : indexed) {
-            int target = defaultTarget;
-            for (const auto& [keys, t] : S2.term.cases)
-                if (std::find(keys.begin(), keys.end(), k) != keys.end()) target = t;
+            int target = d.defaultTarget;
+            for (const auto& [key, t] : d.keys)
+                if (key == k) {
+                    target = t;
+                    break;
+                }
             auto it = std::find_if(groups.begin(), groups.end(), [&](const Group& g) { return g.target == target; });
             if (it == groups.end()) {
                 groups.push_back({target, k, {}});
@@ -979,8 +1220,8 @@ struct StringSwitchPass {
             it->labels.push_back(literal);
         }
         for (Group& g : groups) std::sort(g.labels.begin(), g.labels.end());
-        chain.insert(s2);
-        install(h, c, std::move(groups), defaultTarget, chain);
+        chain.insert(d.blocks.begin(), d.blocks.end());
+        install(h, c, std::move(groups), d.defaultTarget, chain);
         return true;
     }
 
@@ -2864,6 +3105,25 @@ std::vector<int> predecessorsFirst(size_t blocks, const std::function<const std:
     return order;
 }
 
+// A jump through a table of other functions' entry points: "if (i == 0 || i == 3) return f(args);" per callee.
+template <class Emit>
+void dispatchTailCalls(const NativeCode& nc, const std::vector<uint64_t>& callees, const std::string& selector, const std::string& args, Emit emit) {
+    std::vector<std::pair<uint64_t, std::vector<size_t>>> groups;
+    for (size_t k = 0; k < callees.size(); ++k) {
+        if (!callees[k]) continue;  // a value the code handles before it jumps
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return g.first == callees[k]; });
+        if (it == groups.end()) groups.push_back({callees[k], {k}});
+        else it->second.push_back(k);
+    }
+    for (const auto& [callee, keys] : groups) {
+        std::string test;
+        for (size_t k : keys) test += (test.empty() ? "" : " || ") + selector + " == " + std::to_string(k);
+        const NativeCode::Function* f = nc.functionAt(callee);
+        const std::string name = f ? NativeCode::displayName(*f) : "sub_" + hex(callee).substr(2);
+        emit("if (" + test + ") return " + name + "(" + args + ")");
+    }
+}
+
 // A switch over a jump table's index: values that go to the same block share a case body.
 void tableSwitch(Term& t, const std::vector<std::pair<int64_t, int>>& entries, std::string value) {
     t.kind = TermKind::Switch;
@@ -3184,6 +3444,10 @@ private:
         if (d.id >= 32 && d.id < 40) st.fpArgMask |= 1u << (d.id - 32);
     }
 
+    void dispatch(Block& blk, const std::vector<uint64_t>& callees, const std::string& selector, const std::string& args, uint64_t addr) {
+        dispatchTailCalls(nc_, callees, selector, args, [&](const std::string& s) { stmt(blk, s, addr); });
+    }
+
     // A temporary holding `rhs` now (a struct of vectors that several registers then take apart).
     std::string snapshot(Block& blk, const std::string& rhs, uint64_t addr, const std::string& type) {
         const int t = nextSynth_++;
@@ -3469,6 +3733,17 @@ private:
             }
             Reg r;
             const std::string target = ops.empty() || !parseReg(ops[0], r) ? std::string("?") : R(r);
+            // A table of other functions: one tail call per index value.
+            std::vector<uint64_t> callees;
+            std::string selector;
+            Reg sel;
+            if (nc_.jumpTable(cfg_.lines, cb.firstLine + cb.lineCount - 1, callees, selector, true) && parseReg(selector, sel)) {
+                dispatch(blk, callees, R(sel), callArgs(st), in.addr);
+                t.kind = TermKind::Stop;
+                t.text = "__builtin_unreachable()";
+                tailCall_ = true;
+                break;
+            }
             if (st.epilogue || f_.kind == NativeCode::FunctionKind::Plt || nc_.tailJump(cfg_.lines, cb.firstLine + cb.lineCount - 1)) {  // indirect tail call
                 t.kind = TermKind::Return;
                 t.text = "(*" + target + ")(" + callArgs(st) + ")";
@@ -3843,16 +4118,23 @@ private:
                 define(blk, st, d, std::string(cast) + wrap(operand(op1)), false, addr);
                 return;
             }
-        if ((m == "scvtf" || m == "ucvtf") && ops.size() >= 2) {
-            define(blk, st, d, std::string(d.cls == 's' ? "(float)" : "(double)") + wrap(operand(op1)), false, addr);
+        if ((m == "scvtf" || m == "ucvtf") && ops.size() >= 2 && d.id >= 32 && d.cls != 'v') {
+            std::string e = std::string(d.cls == 's' ? "(float)" : "(double)") + wrap(operand(op1));
+            int64_t fbits = 0;
+            if (ops.size() == 3 && parseImm(op2, fbits) && fbits > 0) e = wrap(e) + " / " + std::to_string(1ull << fbits) + ".0";
+            define(blk, st, d, e, false, addr);
             return;
         }
         if ((m.rfind("fcvtz", 0) == 0 || m.rfind("fcvta", 0) == 0 || m.rfind("fcvtm", 0) == 0 || m.rfind("fcvtn", 0) == 0 ||
              m.rfind("fcvtp", 0) == 0) &&
-            ops.size() >= 2) {
+            ops.size() >= 2 && d.cls != 'v') {
             const bool u = m.size() > 5 && m[5] == 'u';
             const std::string cast = d.cls == 'w' ? (u ? "(uint32_t)" : "(int32_t)") : (u ? "(uint64_t)" : "(int64_t)");
-            define(blk, st, d, cast + wrap(operand(op1)), false, addr);
+            int64_t fbits = 0;
+            if (ops.size() == 3 && parseImm(op2, fbits) && fbits > 0)  // fixed point: scaled before the truncation
+                define(blk, st, d, cast + "(" + wrap(operand(op1)) + " * " + std::to_string(1ull << fbits) + ".0)", false, addr);
+            else
+                define(blk, st, d, cast + wrap(operand(op1)), false, addr);
             return;
         }
         if (m == "fcvt" && ops.size() >= 2) {
@@ -3930,6 +4212,110 @@ private:
         return true;
     }
 
+    // Advanced SIMD forms the name table does not cover: vector immediates with a shift, floating-point compares and
+    // pairwise operations, fixed-point conversions, and system instructions (as GNU C inline assembly).
+    bool neonMore(Block& blk, State& st, const NativeCode::Line& l, const std::vector<std::string>& ops) {
+        const arm64::Insn& in = l.insn;
+        const std::string& m = in.mnemonic;
+        const uint64_t addr = in.addr;
+        Reg d;
+        if (m == "sys" && !ops.empty()) {  // dc zva, ic ivau, ...: what the instruction does has no C operator
+            Reg r;
+            const bool withReg = parseReg(ops.back(), r);
+            std::string text = "sys " + in.operands;
+            if (withReg) text = text.substr(0, text.rfind(',')) + ", %0";
+            stmt(blk, "__asm__ volatile(\"" + text + "\"" + (withReg ? " : : \"r\"(" + R(r) + ")" : std::string()) + ")", addr);
+            return true;
+        }
+        if (ops.empty() || !parseReg(ops[0], d)) return false;
+        const VecShape shape = vecShape(ops[0]);
+        if ((m == "movi" || m == "mvni") && ops.size() >= 2) {
+            int64_t imm = 0;
+            if (!parseImm(ops[1], imm)) return false;
+            uint64_t v = static_cast<uint64_t>(imm);
+            if (ops.size() == 3 && ops[2].rfind("lsl #", 0) == 0) v <<= std::atoi(ops[2].c_str() + 5);
+            else if (ops.size() == 3 && ops[2].rfind("msl #", 0) == 0) {
+                const int k = std::atoi(ops[2].c_str() + 5);
+                v = (v << k) | ((1ull << k) - 1);  // shifting ones in
+            }
+            if (!shape.bits) {  // movi d0, #0xff00ff...: a 64-bit constant
+                define(blk, st, d, hex(m == "mvni" ? ~v : v), true, addr, false, false, true);
+                return true;
+            }
+            if (m == "mvni") v = ~v & (shape.bits == 64 ? ~0ull : (1ull << shape.bits) - 1);
+            define(blk, st, d, "vdup" + std::string(shape.q ? "q" : "") + "_n_u" + std::to_string(shape.bits) + "(" + hex(v) + ")", true, addr);
+            return true;
+        }
+        if (!shape.bits) {
+            // Scalar pairwise: fmaxp s0, v0.2s / faddp d0, v1.2d / addp d0, v0.2d.
+            static const std::pair<const char*, const char*> scalar[] = {{"faddp", "vpadd"}, {"fmaxp", "vpmax"}, {"fminp", "vpmin"},
+                                                                         {"fmaxnmp", "vpmaxnm"}, {"fminnmp", "vpminnm"}, {"addp", "vpadd"}};
+            Reg v;
+            if (ops.size() == 2 && parseReg(ops[1], v))
+                for (const auto& [name, acle] : scalar)
+                    if (m == name) {
+                        const VecShape from = vecShape(ops[1]);
+                        const bool fp = m[0] == 'f';
+                        const std::string suffix = from.bits == 64 ? (fp ? "qd_f64" : "d_u64") : "s_f32";
+                        v.name = ops[1].substr(0, ops[1].find('.'));
+                        define(blk, st, d, std::string(acle) + suffix + "(" + R(v) + ")", true, addr);
+                        return true;
+                    }
+            return false;
+        }
+        const std::string q = shape.q ? "q" : "";
+        const std::string ftype = "_f" + std::to_string(shape.bits);
+        const auto reg = [&](size_t k, std::string& out) {
+            Reg r;
+            if (k >= ops.size() || !parseReg(ops[k], r)) return false;
+            r.name = ops[k].substr(0, ops[k].find('.'));
+            out = R(r);
+            return true;
+        };
+        // Floating-point compares, with a register or with zero.
+        if (m.size() == 5 && m.rfind("fcm", 0) == 0 && ops.size() == 3) {
+            const std::string op = m.substr(3);
+            std::string a, b;
+            if (!reg(1, a)) return false;
+            if (ops[2] == "#0.0" || ops[2] == "#0") define(blk, st, d, "vc" + op + "z" + q + ftype + "(" + a + ")", true, addr);
+            else if (reg(2, b)) define(blk, st, d, "vc" + op + q + ftype + "(" + a + ", " + b + ")", true, addr);
+            else return false;
+            return true;
+        }
+        // Pairwise floating point.
+        static const std::pair<const char*, const char*> pairwise[] = {{"faddp", "vpadd"}, {"fmaxp", "vpmax"}, {"fminp", "vpmin"},
+                                                                       {"fmaxnmp", "vpmaxnm"}, {"fminnmp", "vpminnm"}, {"fmax", "vmax"},
+                                                                       {"fmin", "vmin"}, {"fmaxnm", "vmaxnm"}, {"fminnm", "vminnm"}, {"fabd", "vabd"}};
+        for (const auto& [name, acle] : pairwise)
+            if (m == name && ops.size() == 3) {
+                std::string a, b;
+                if (!reg(1, a) || !reg(2, b)) return false;
+                define(blk, st, d, std::string(acle) + q + ftype + "(" + a + ", " + b + ")", true, addr);
+                return true;
+            }
+        if ((m == "fcvtzs" || m == "fcvtzu" || m == "scvtf" || m == "ucvtf") && ops.size() == 2) {
+            std::string a;
+            if (!reg(1, a)) return false;
+            const std::string bits = std::to_string(shape.bits);
+            const std::string name = m[0] == 'f' ? "vcvt" + q + "_" + (m[5] == 'u' ? "u" : "s") + bits + ftype
+                                                 : "vcvt" + q + ftype + "_" + (m[0] == 'u' ? "u" : "s") + bits;
+            define(blk, st, d, name + "(" + a + ")", true, addr);
+            return true;
+        }
+        // Fixed-point conversions: fcvtzs v2.4s, v2.4s, #15 is vcvtq_n_s32_f32(v2, 15).
+        if ((m == "fcvtzs" || m == "fcvtzu" || m == "scvtf" || m == "ucvtf") && ops.size() == 3) {
+            std::string a;
+            int64_t fbits = 0;
+            if (!reg(1, a) || !parseImm(ops[2], fbits)) return false;
+            const std::string bits = std::to_string(shape.bits);
+            const std::string name = m[0] == 'f' ? "vcvt" + q + "_n_" + (m[5] == 'u' ? "u" : "s") + bits + ftype
+                                                 : "vcvt" + q + "_n" + ftype + "_" + (m[0] == 'u' ? "u" : "s") + bits;
+            define(blk, st, d, name + "(" + a + ", " + std::to_string(fbits) + ")", true, addr);
+            return true;
+        }
+        return false;
+    }
+
     // An Advanced SIMD instruction as its arm_neon.h call `name`: vector registers as values, a load defining the
     // register it fills (vld1q_u32(p)), a store taking the pointer first, lanes as an index, accumulating forms taking
     // the destination first, and the post-index write-back. False: not a shape this handles.
@@ -3954,12 +4340,30 @@ private:
             const bool load = name.rfind("vld", 0) == 0;
             if (regs.size() > 1) {
                 // Several registers travel as one arm_neon.h struct: uint32x4x4_t, its .val[k] the registers.
-                if (!lane.empty()) return false;
                 const VecShape s = vecShape(items[0]);
                 if (!s.bits) return false;
+                const bool wide = s.q || !lane.empty();  // a lane form works on whole q registers
                 const std::string type = std::string(name.find("_s") != std::string::npos ? "int" : "uint") + std::to_string(s.bits) + "x" +
-                                         std::to_string((s.q ? 128 : 64) / s.bits) + "x" + std::to_string(regs.size()) + "_t";
-                if (load) {
+                                         std::to_string((wide ? 128 : 64) / s.bits) + "x" + std::to_string(regs.size()) + "_t";
+                if (!lane.empty()) {
+                    std::string list;
+                    for (const Reg& r : regs) {
+                        Reg whole = r;
+                        whole.name = "v" + std::to_string(r.id - 32);
+                        list += (list.empty() ? "" : ", ") + R(whole);
+                    }
+                    const std::string packed = "(" + type + "){{" + list + "}}";
+                    if (load) {
+                        const std::string all = snapshot(blk, name + "(" + ptr + ", " + packed + ", " + lane + ")", addr, type);
+                        for (size_t k = 0; k < regs.size(); ++k) {
+                            Reg whole = regs[k];
+                            whole.name = "v" + std::to_string(regs[k].id - 32);
+                            define(blk, st, whole, all + ".val[" + std::to_string(k) + "]", true, addr);
+                        }
+                    } else {
+                        stmt(blk, name + "(" + ptr + ", " + packed + ", " + lane + ")", addr);
+                    }
+                } else if (load) {
                     const std::string all = snapshot(blk, name + "(" + ptr + ")", addr, type);
                     for (size_t k = 0; k < regs.size(); ++k) define(blk, st, regs[k], all + ".val[" + std::to_string(k) + "]", true, addr);
                 } else {
@@ -4062,6 +4466,7 @@ private:
             }
         }
         if ((m == "umov" || m == "smov") && neonCall(blk, st, l, ops, "vgetq_lane")) return;
+        if (neonMore(blk, st, l, ops)) return;
         if (const std::string named = neonA64Name(m, ops); !named.empty() && neonCall(blk, st, l, ops, named)) return;
         std::string args;
         size_t first = 0;
@@ -4921,6 +5326,40 @@ private:
         return true;
     }
 
+    // ldrd / strd with both registers spelled out (the A32 two-operand form names only the first).
+    void armPair(Block& blk, State& st, size_t i, const std::vector<std::string>& ops, const std::string& guard) {
+        const std::string& m = mnemonic_[i];
+        const uint64_t addr = lines_[i].insn.addr;
+        const bool load = m[0] == 'l';
+        postUpdate_ = {-1, 0};
+        Address a;
+        if (!armMemory(blk, st, ops, 2, addr, a)) return fallback(blk, st, i, ops, load);
+        for (size_t k = 0; k < 2; ++k) {
+            int r = 0, bits = 0;
+            if (!parseRegister(ops[k], r, bits)) return fallback(blk, st, i, ops, load);
+            Address at = a;
+            if (k) {
+                if (!at.slot.empty() && at.slot.rfind("sp_", 0) == 0) at.slot = slotName(false, std::strtoll(at.slot.c_str() + 3, nullptr, 16) + 4);
+                else if (!at.slot.empty() && at.slot.rfind("stk_", 0) == 0) {
+                    const int off = static_cast<int>(std::strtol(at.slot.c_str() + 4, nullptr, 16)) + 4;
+                    maxStackArg_ = std::max(maxStackArg_, off);
+                    at.slot = "stk_" + hex(static_cast<uint64_t>(off)).substr(2);
+                } else if (!at.slot.empty() && at.slot.rfind("fp_m", 0) == 0) at.slot = slotName(true, -std::strtoll(at.slot.c_str() + 4, nullptr, 16) + 4);
+                else if (!at.slot.empty() && at.slot.rfind("fp_", 0) == 0) at.slot = slotName(true, std::strtoll(at.slot.c_str() + 3, nullptr, 16) + 4);
+                else if (!at.expr.empty()) at.expr += " + 4";
+                else at.global += 4;
+            }
+            const std::string lv = deref(at, "uint32_t");
+            if (load) {
+                if (guard.empty()) define(blk, st, r, lv, true, addr, true);
+                else define(blk, st, r, guard + " ? " + lv + " : " + read(r), false, addr, true);
+            } else {
+                stmt(blk, (guard.empty() ? "" : "if (" + guard + ") ") + lv + " = " + read(r), addr);
+            }
+        }
+        if (postUpdate_.first >= 0) define(blk, st, postUpdate_.first, read(postUpdate_.first) + (postUpdate_.second < 0 ? " - " + number(-postUpdate_.second) : " + " + number(postUpdate_.second)), false, addr);
+    }
+
     // Scalar A32 / Thumb instructions with a C spelling: carries, long and high multiplies, bit fields, rotates,
     // exclusive accesses, system calls, the thread pointer and moves between core and NEON registers.
     bool armScalar(Block& blk, State& st, size_t i, const std::vector<std::string>& ops, const std::string& guard, bool hasD, int d) {
@@ -4977,6 +5416,15 @@ private:
             std::string e = half(1, m[4]) + " * " + half(2, m[5]);
             if (m[1] == 'm' && m[2] == 'l') e = val(3) + " + " + e;
             set(d, e);
+            return true;
+        }
+        if (m.rfind("vnmul.", 0) == 0 && hasD && ops.size() == 3) {
+            set(d, "-(" + wrap(val(1)) + " * " + wrap(val(2)) + ")");
+            return true;
+        }
+        if ((m == "uxtab" || m == "uxtah" || m == "sxtab" || m == "sxtah") && hasD && n >= 3) {
+            const std::string cast = m[0] == 'u' ? (m[4] == 'b' ? "(uint8_t)" : "(uint16_t)") : (m[4] == 'b' ? "(int8_t)" : "(int16_t)");
+            set(d, wrap(val(1)) + " + " + cast + wrap(val(2)));
             return true;
         }
         if (m == "ror" && hasD && n >= 2) {
@@ -5093,17 +5541,17 @@ private:
             }
         }
         // vmov r0, r1, d16 / vmov d16, r0, r1: a d register as two words.
-        if (m == "vmov" && ops.size() == 3 && guard.empty()) {
+        if (m == "vmov" && ops.size() == 3) {
             int a = 0, b = 0, c = 0, bits = 0;
             if (!parseRegister(ops[0], a, bits) || !parseRegister(ops[1], b, bits) || !parseRegister(ops[2], c, bits)) return false;
             if (a < kFp && b < kFp && c >= kFp) {
                 const std::string whole = snapshot(blk, read(c), addr, "uint64_t");
-                define(blk, st, a, "(uint32_t)" + whole, false, addr);
-                define(blk, st, b, "(uint32_t)(" + whole + " >> 32)", false, addr);
+                set(a, "(uint32_t)" + whole);
+                set(b, "(uint32_t)(" + whole + " >> 32)");
                 return true;
             }
             if (a >= kFp && b < kFp && c < kFp) {
-                define(blk, st, a, "(uint64_t)" + read(c) + " << 32 | " + read(b), false, addr);
+                set(a, "(uint64_t)" + read(c) + " << 32 | " + read(b));
                 return true;
             }
         }
@@ -5698,6 +6146,20 @@ private:
             x86Store(blk, st, ops[0], target, value(1), true, addr, readsMem);  // a store that bypasses the cache
             return true;
         }
+        if ((m == "fnstenv" || m == "fldenv" || m == "fnsave" || m == "frstor") && ops.size() == 1) {  // the x87 environment, 28 bytes
+            Address a;
+            std::string type, vtype;
+            if (!parseX86Memory(st, ops[0], target, a, type)) return false;
+            stmt(blk, "__builtin_ia32_" + m + "(" + addressOf(a, vtype) + ")", addr);
+            return true;
+        }
+        if (m == "cpuid") {  // leaf in eax, sub-leaf in ecx; eax, ebx, ecx and edx come back (<intrin.h> __cpuidex)
+            const std::string info = "cpuid" + std::to_string(cpuidCount_++);
+            stmt(blk, "int " + info + "[4]; __cpuidex(" + info + ", " + read(0) + ", " + read(1) + ")", addr);
+            static const int order[4] = {0, 3, 1, 2};  // eax, ebx, ecx, edx
+            for (int k = 0; k < 4; ++k) define(blk, st, order[k], info + "[" + std::to_string(k) + "]", true, addr, true, false);
+            return true;
+        }
         if ((m == "stmxcsr" || m == "ldmxcsr") && ops.size() == 1) {
             if (m == "stmxcsr") x86Store(blk, st, ops[0], target, "_mm_getcsr()", true, addr, readsMem);
             else stmt(blk, "_mm_setcsr(" + value(0) + ")", addr);
@@ -5819,6 +6281,7 @@ private:
         const std::string guard = cc_[i].empty() ? std::string() : condExpr(flagCond(st.flags, cc_[i]));
         if (!in.known) {
             if (m == ".word" || m == ".short") return;  // a literal pool or a branch table: data, never executed
+            if (m == ".word 0x46c04778") return;       // bx pc; nop: a stub switching to ARM state
             stmt(blk, "__asm(\"" + m + " " + in.operands + "\")", addr);
             return;
         }
@@ -5865,6 +6328,10 @@ private:
             set(d, e, true, false, true, type);
             st.consts[d] = l.dataAddr;
             return;
+        }
+        if ((m == "ldrd" || m == "strd") && ops.size() == 2 && hasD && d < 15 && !ops[1].empty() && ops[1][0] == '[') {
+            std::vector<std::string> full = {ops[0], "r" + std::to_string(d + 1), ops[1]};  // the implied second register
+            return armPair(blk, st, i, full, guard);
         }
         if (m.rfind("ldr", 0) == 0 || m.rfind("str", 0) == 0 || m == "vldr" || m == "vstr") {
             const bool load = m[0] == 'l' || m == "vldr";
@@ -5926,19 +6393,20 @@ private:
             if (writeBack) baseName.pop_back();
             int base = 0, bits = 0;
             const std::vector<std::string> list = splitOps(std::string_view(ops[1]).substr(1, ops[1].size() - 2));
-            if (parseRegister(baseName, base, bits) && base != 13 && guard.empty()) {
+            if (parseRegister(baseName, base, bits) && base != 13) {
                 const bool load = m[0] == 'l';
+                const std::string when = guard.empty() ? std::string() : "if (" + guard + ") ";
                 int own = -1;  // loading the base itself happens last
                 for (size_t k = 0; k < list.size(); ++k) {
                     int r = 0;
                     if (!parseRegister(list[k], r, bits)) return fallback(blk, st, i, ops, false);
                     const std::string at = "*(uint32_t *)" + (k ? "(" + read(base) + " + " + std::to_string(4 * k) + ")" : read(base));
-                    if (!load) stmt(blk, at + " = " + read(r), addr);
+                    if (!load) stmt(blk, when + at + " = " + read(r), addr);
                     else if (r == base) own = static_cast<int>(k);
-                    else define(blk, st, r, at, true, addr, true);
+                    else set(r, at, true, true, false, "");
                 }
-                if (own >= 0) define(blk, st, base, "*(uint32_t *)" + (own ? "(" + read(base) + " + " + std::to_string(4 * own) + ")" : read(base)), true, addr, true);
-                else if (writeBack) define(blk, st, base, read(base) + " + " + std::to_string(4 * list.size()), false, addr);
+                if (own >= 0) set(base, "*(uint32_t *)" + (own ? "(" + read(base) + " + " + std::to_string(4 * own) + ")" : read(base)), true, true, false, "");
+                else if (writeBack) set(base, read(base) + " + " + std::to_string(4 * list.size()), false, false, false, "");
                 return;
             }
         }
@@ -5951,6 +6419,14 @@ private:
         }
         if ((m == "vcmp.f32" || m == "vcmp.f64" || m == "vcmpe.f32" || m == "vcmpe.f64") && ops.size() >= 2) {
             st.flags = Flags{Flags::FCmp, armOperand(ops[0]), armOperand(ops[1]), ""};
+            return;
+        }
+        if (m == "vmsr" && ops.size() == 2 && ops[0] == "fpscr") {
+            stmt(blk, (guard.empty() ? "" : "if (" + guard + ") ") + "__builtin_arm_set_fpscr(" + armOperand(ops[1]) + ")", addr);
+            return;
+        }
+        if (m == "vmrs" && ops.size() == 2 && ops[1] == "fpscr" && hasD && d < 15) {  // the whole status word, not the flags
+            set(d, "__builtin_arm_get_fpscr()", true, false, false, "");
             return;
         }
         if (m == "vmrs") return;
@@ -6265,11 +6741,40 @@ private:
                                  : arm_ ? std::string("table")
                                         : x86Value(st, ops[0], in.target, mem);
             // add pc, r12, pc after ldr r12, =offset: a hand-made PLT entry the listing already names ("puts@plt").
+            // A table of other functions: one tail call per index value.
+            std::vector<uint64_t> callees;
+            std::string selector;
+            int sel = 0, selBits = 0;
+            if (nc_.jumpTable(lines_, i, callees, selector, true) && parseRegister(selector, sel, selBits)) {
+                dispatchTailCalls(nc_, callees, read(sel), callArgs(st, true), [&](const std::string& s) { stmt(blk, s, in.addr); });
+                t.kind = TermKind::Stop;
+                t.text = "__builtin_unreachable()";
+                tailCall_ = true;
+                break;
+            }
             const std::string& note = lines_[i].comment;
+            // ... or names the function directly (libc's ARM-to-Thumb stubs: "add pc, r12, pc ; __gettimeofday").
+            const bool named = !note.empty() && note.find_first_of(" +;[]=\"") == std::string::npos && note.rfind("0x", 0) != 0 &&
+                               note.find("@got") == std::string::npos;
+            // jmp ecx after pop ecx: the return address taken off the stack earlier (vfork).
+            bool popped = false;
+            if (!arm_ && ops.size() == 1 && parseRegister(ops[0], id, bits))
+                for (size_t k = i; k-- > 0 && i - k < 64;) {
+                    const std::vector<std::string> o = splitOps(lines_[k].insn.operands);
+                    if (o.empty() || o[0] != ops[0] || lines_[k].insn.flow != arm64::Flow::Normal) continue;
+                    popped = lines_[k].insn.mnemonic == "pop";
+                    break;
+                }
             if (const size_t plt = note.find("@plt"); plt != std::string::npos && note.find_first_of(" ;") > plt) {
                 t.kind = TermKind::Return;
                 t.text = note.substr(0, plt) + "(" + callArgs(st, true) + ")";
                 tailCall_ = true;
+            } else if (named) {
+                t.kind = TermKind::Return;
+                t.text = note + "(" + callArgs(st, true) + ")";
+                tailCall_ = true;
+            } else if (popped) {
+                t.kind = TermKind::Return;
             } else if (f_.kind == NativeCode::FunctionKind::Plt || nc_.tailJump(lines_, i)) {
                 t.kind = TermKind::Return;
                 t.text = "(*" + wrap(target) + ")(" + callArgs(st, true) + ")";
@@ -6359,6 +6864,7 @@ private:
     std::map<std::string, std::vector<std::string>> types_;
     bool returnsValue_ = false, tailCall_ = false;
     bool fpuReturns_ = false;  // i386: a float or double comes back in st(0)
+    int cpuidCount_ = 0;       // names of the result arrays of cpuid
     std::set<size_t> conditionalTables_;  // lines of conditional table dispatches (ldrls pc, ...)
     bool frame_ = false;      // a frame pointer was set up
     bool prologue_ = true;    // x86: still saving registers

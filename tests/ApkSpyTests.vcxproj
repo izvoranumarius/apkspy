@@ -355,6 +355,7 @@
     <ClCompile Include="..\src\analysis\EmuCrypto.cpp" />
     <ClCompile Include="..\src\analysis\Mapping.cpp" />
     <ClCompile Include="..\src\analysis\Insights.cpp" />
+    <ClCompile Include="..\src\analysis\JniTrace.cpp" />
     <ClCompile Include="..\src\analysis\X86.cpp" />
     <ClCompile Include="..\src\analysis\KotlinMetadata.cpp" />
     <ClCompile Include="..\src\debug\FridaBridge.cpp" />
@@ -362,6 +363,7 @@
     <ClCompile Include="..\src\core\Bundle.cpp" />
     <ClCompile Include="..\src\core\ProtoXml.cpp" />
     <ClCompile Include="..\src\app\Shortcuts.cpp" />
+    <ClCompile Include="..\src\app\SystemTheme.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
