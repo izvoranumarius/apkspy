@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include "analysis/Arm32.hpp"
@@ -88,9 +89,16 @@ public:
     ControlFlow controlFlow(const Function& f, size_t maxInsns) const;
     // The targets, in index order, of the jump table that line `at` of a listing dispatches through. `index` receives
     // the register the bounds check compared (the switched value).
-    bool jumpTable(const std::vector<Line>& lines, size_t at, std::vector<uint64_t>& targets, std::string& index) const;
+    // `external`: a table of other functions' entry points (a dispatch of tail calls) instead of places in this one.
+    bool jumpTable(const std::vector<Line>& lines, size_t at, std::vector<uint64_t>& targets, std::string& index, bool external = false) const;
     // Whether the indirect jump at line `at` is a call through a function pointer in tail position.
     bool tailJump(const std::vector<Line>& lines, size_t at) const;
+    // i386: the address in `reg` before line `before` when the code computed it from its own position (pc thunk) or
+    // from the GOT base.
+    bool pcRelative(const std::vector<Line>& lines, size_t before, const std::string& reg, uint64_t& value) const;
+    // The constant address `reg` holds on entry to line `at`, by walking the listing's control flow backwards.
+    // `lenient`: collects every constant that reaches the register, nearest first, ignoring paths that never produce one.
+    bool addressAt(const std::vector<Line>& lines, size_t at, const std::string& reg, uint64_t& value, std::vector<uint64_t>* lenient = nullptr) const;
 
     std::vector<Ref> refsTo(uint64_t addr, size_t limit) const;
     std::vector<Ref> refsFrom(const Function& f, size_t limit) const;  // calls / data refs made by f

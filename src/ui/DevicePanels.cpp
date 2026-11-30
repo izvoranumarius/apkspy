@@ -9,6 +9,7 @@
 #include "core/TextUtils.hpp"
 #include "ui/AbiUi.hpp"
 #include "ui/UiUtil.hpp"
+#include "app/ShortcutKeys.hpp"
 
 namespace {
 
@@ -431,17 +432,17 @@ void DebuggerPanel::processShortcuts() {
     DebugSession& d = devices_.debugger();
     const DebugSession::State state = d.state();
     if (state != DebugSession::State::Running && state != DebugSession::State::Suspended) return;
-    const bool shift = ImGui::GetIO().KeyShift;
     const bool suspended = state == DebugSession::State::Suspended;
-    // x64dbg-like: F9 run, F12 pause, F7 step into, F8 step over, Ctrl+F9 / Shift+F8 step out.
-    if (ImGui::IsKeyPressed(ImGuiKey_F9, false) && suspended) {
-        if (ImGui::GetIO().KeyCtrl) d.step(2);
-        else d.resume();
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_F12, false) && state == DebugSession::State::Running) d.suspend();
+    // x64dbg-like by default (F9 run, F12 pause, F7 step into, F8 step over, Shift+F8 / Ctrl+F9 step out);
+    // Settings > Keyboard (Debugger) changes them.
+    using shortcuts::pressed;
     if (suspended) {
-        if (ImGui::IsKeyPressed(ImGuiKey_F7, false)) d.step(0);
-        if (ImGui::IsKeyPressed(ImGuiKey_F8, false)) d.step(shift ? 2 : 1);
+        if (pressed("debug-resume")) d.resume();
+        if (pressed("debug-step-into")) d.step(0);
+        if (pressed("debug-step-over")) d.step(1);
+        if (pressed("debug-step-out") || pressed("debug-run-to-return")) d.step(2);
+    } else if (state == DebugSession::State::Running && pressed("debug-pause")) {
+        d.suspend();
     }
 }
 
@@ -457,21 +458,22 @@ void DebuggerPanel::drawContents() {
                             : s.state == DebugSession::State::Failed  ? kError()
                                                                       : kDim();
     if (attached) {
-        const auto keyTip = [](const char* text) {
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text);
+        const auto keyTip = [](const char* action) {
+            const std::string text = shortcuts::label(action);
+            if (ImGui::IsItemHovered() && !text.empty()) ImGui::SetTooltip("%s", text.c_str());
         };
         if (ImGui::Button(suspended ? "Resume" : "Pause")) {
             if (suspended) d.resume();
             else d.suspend();
         }
-        keyTip(suspended ? "F9" : "F12");
+        keyTip(suspended ? "debug-resume" : "debug-pause");
         if (!suspended) ImGui::BeginDisabled();
         if (ui::flowButton("Step into")) d.step(0);
-        keyTip("F7");
+        keyTip("debug-step-into");
         if (ui::flowButton("Step over")) d.step(1);
-        keyTip("F8");
+        keyTip("debug-step-over");
         if (ui::flowButton("Step out")) d.step(2);
-        keyTip("Ctrl+F9");
+        keyTip("debug-step-out");
         if (!suspended) ImGui::EndDisabled();
         if (ui::flowButton("Detach")) d.detach();
         ImGui::SameLine(0.f, ui::em(1.f));

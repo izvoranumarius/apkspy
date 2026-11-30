@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include "app/ShortcutKeys.hpp"
 #include "app/Theme.hpp"
 #include "core/Paths.hpp"
 #include "core/Settings.hpp"
@@ -323,10 +324,10 @@ void ScriptPanel::drawContents() {
     }
 
     const bool running = runner_.running();
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_F5, false) && !running) run();
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && shortcuts::pressed("script-run") && !running) run();
     ImGui::BeginDisabled(running || current_.empty());
     if (ImGui::Button("Run")) run();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("F5");
+    if (ImGui::IsItemHovered() && !shortcuts::label("script-run").empty()) ImGui::SetTooltip("%s", shortcuts::label("script-run").c_str());
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!running);
     if (ui::flowButton("Stop")) runner_.stop();

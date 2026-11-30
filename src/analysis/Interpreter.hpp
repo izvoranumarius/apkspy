@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 #include "analysis/ApkAnalysis.hpp"
@@ -56,6 +57,7 @@ struct SweepStats {
     size_t callSites = 0;     // call sites with constant arguments
     size_t failed = 0;        // call sites the interpreter could not run
     std::string firstError;   // the first reason it stopped
+    std::map<std::string, size_t> reasons;  // why call sites failed, and how often
 };
 
 // Finds string-decoding routines, evaluates every call site whose arguments are constants (straight-line

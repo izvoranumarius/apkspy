@@ -1177,7 +1177,7 @@ LogVerdict judgeLog(const LogCall& call) {
         const std::string* shown = &call.flows.front();
         for (const std::string& flow : call.flows) {
             bool c = false;
-            const std::string named = sensitiveWord(flow.substr(0, std::min(flow.find(", passed in by "), flow.find(", kept in field "))), c);
+            const std::string named = sensitiveWord(flow.substr(0, std::min({flow.find(", passed in by "), flow.find(", kept in field "), flow.find(", logged in native code by "), flow.find(", returned by native "), flow.find(" (by reflection)")})), c);
             const bool platform = flow.rfind("the ", 0) == 0 && flow.rfind("the value stored as", 0) != 0;
             if ((c || platform || flow.rfind("cookies", 0) == 0) && worst != Severity::High) worst = Severity::High, shown = &flow;
         }

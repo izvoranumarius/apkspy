@@ -10,6 +10,7 @@
 #include "core/TextUtils.hpp"
 #include "ui/AnalysisPanel.hpp"
 #include "ui/UiUtil.hpp"
+#include "app/ShortcutKeys.hpp"
 
 namespace {
 
@@ -303,7 +304,8 @@ void AnalysisPanel::drawNativeListing(const NativeCode& nc) {
                 focusAddr_ = l.insn.addr;
                 const Annotation location = nativeLocation(nc, l);
                 const Annotation* comment = notes.at(Annotation::Kind::Comment, location);
-                if (ImGui::MenuItem(notes.at(Annotation::Kind::Bookmark, location) ? "Remove bookmark" : "Add bookmark", "Ctrl+B"))
+                if (ImGui::MenuItem(notes.at(Annotation::Kind::Bookmark, location) ? "Remove bookmark" : "Add bookmark",
+                                    shortcuts::label("toggle-bookmark").c_str()))
                     notes.toggleBookmark(location);
                 if (ImGui::MenuItem(comment ? "Edit comment..." : "Add comment...", ";")) nativeComment_.open(notes, location);
                 if (comment && ImGui::MenuItem("Remove comment")) notes.remove(comment->id);
@@ -366,8 +368,8 @@ void AnalysisPanel::nativeShortcuts(const NativeCode& nc, const std::vector<Nati
     for (const auto& l : lines) {
         if (l.insn.addr != focusAddr_) continue;
         if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false)) ImGui::SetClipboardText(nativeLineText(l).c_str());
-        if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false)) notes.toggleBookmark(nativeLocation(nc, l));
-        if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Semicolon, false)) nativeComment_.open(notes, nativeLocation(nc, l));
+        if (shortcuts::pressed("toggle-bookmark")) notes.toggleBookmark(nativeLocation(nc, l));
+        if (shortcuts::pressed("add-comment")) nativeComment_.open(notes, nativeLocation(nc, l));
         break;
     }
 }

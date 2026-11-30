@@ -33,13 +33,33 @@ ImGuiKey toImGuiKey(const std::string& name) {
     return ImGuiKey_None;
 }
 
-bool pressed(const Chord& c) {
+namespace {
+ImGuiKey keypadTwin(const std::string& name) {
+    if (name.size() == 1 && name[0] >= '0' && name[0] <= '9') return static_cast<ImGuiKey>(ImGuiKey_Keypad0 + (name[0] - '0'));
+    if (name == "Equal") return ImGuiKey_KeypadAdd;
+    if (name == "Minus") return ImGuiKey_KeypadSubtract;
+    if (name == "Enter") return ImGuiKey_KeypadEnter;
+    if (name == "Period") return ImGuiKey_KeypadDecimal;
+    if (name == "Slash") return ImGuiKey_KeypadDivide;
+    return ImGuiKey_None;
+}
+}  // namespace
+
+bool pressed(const Chord& c, bool repeat, bool anyShift) {
     if (!c.valid()) return false;
     const ImGuiKey key = toImGuiKey(c.key);
     if (key == ImGuiKey_None) return false;
     const ImGuiIO& io = ImGui::GetIO();
-    return io.KeyCtrl == c.ctrl && io.KeyShift == c.shift && io.KeyAlt == c.alt && ImGui::IsKeyPressed(key, false);
+    if (io.KeyCtrl != c.ctrl || io.KeyAlt != c.alt) return false;
+    if (io.KeyShift != c.shift && !(anyShift && !c.shift)) return false;
+    if (ImGui::IsKeyPressed(key, repeat)) return true;
+    const ImGuiKey twin = keypadTwin(c.key);
+    return twin != ImGuiKey_None && ImGui::IsKeyPressed(twin, repeat);
 }
+
+bool pressed(const char* actionId, bool repeat, bool anyShift) { return pressed(active().chord(actionId), repeat, anyShift); }
+
+std::string label(const char* actionId) { return active().label(actionId); }
 
 bool captureChord(Chord& out) {
     const ImGuiIO& io = ImGui::GetIO();

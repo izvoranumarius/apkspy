@@ -275,7 +275,8 @@ std::string ResourceTable::renderBag(const Entry& e) const {
     const std::string type = e.typeIndex < typeNames_.size() ? typeNames_[e.typeIndex] : std::string();
     static const char* const quantities[6] = {"other", "zero", "one", "two", "few", "many"};
     const bool plural = type == "plurals", style = type == "style";
-    const bool array = !plural && !style && !bag.values.empty() && (bag.values.front().name >> 16) == 0x0200;
+    // aapt2 keys array items 0x01000001 + i, aapt (1) 0x02000000 + i
+    const bool array = !plural && !style && !bag.values.empty() && (type == "array" || (bag.values.front().name >> 16) == 0x0200);
     std::string out;
     for (const Bag::Value& v : bag.values) {
         if (out.size() > 400) {

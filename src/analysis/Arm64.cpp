@@ -810,6 +810,10 @@ Insn fp(Insn& i) {
             i.operands = v(rd, arr) + ", " + v(rn, kArrangement[size + 1][1]) + ", " + uimm(right);
             return i;
         }
+        case 0x1c:  // scvtf / ucvtf vd, vn, #fbits
+        case 0x1f:  // fcvtzs / fcvtzu vd, vn, #fbits
+            if (size < 2) break;
+            return plain(opcode == 0x1c ? (u ? "ucvtf" : "scvtf") : (u ? "fcvtzu" : "fcvtzs"), right);
         case 0x14:  // sshll / ushll (uxtl when the shift is 0)
             if (size == 3) break;
             i.mnemonic = std::string(u ? "ushll" : "sshll") + (q ? "2" : "");
@@ -1098,6 +1102,15 @@ Insn fp(Insn& i) {
         if (!m) return unknown(i);
         const bool dbl = size & 1;
         return make(i, m, vreg(rd, dbl ? 'd' : 's') + ", v" + std::to_string(rn) + (dbl ? ".2d" : ".2s"));
+    }
+    if (bits(w, 30, 24) == 0x1e && !bit(w, 21) && !bit(w, 29) && sz != '?' && sz != 'h') {  // fcvtzs w9, d1, #24
+        const unsigned rmode = bits(w, 20, 19), opcode = bits(w, 18, 16), scale = bits(w, 15, 10);
+        const bool x = bit(w, 31);
+        if (!x && scale < 32) return unknown(i);
+        const std::string fbits = "#" + std::to_string(64 - scale);
+        if (rmode == 3 && opcode <= 1) return make(i, opcode ? "fcvtzu" : "fcvtzs", reg(rd, x) + ", " + vreg(rn, sz) + ", " + fbits);
+        if (rmode == 0 && (opcode == 2 || opcode == 3)) return make(i, opcode == 3 ? "ucvtf" : "scvtf", vreg(rd, sz) + ", " + reg(rn, x) + ", " + fbits);
+        return unknown(i);
     }
     if ((bits(w, 30, 24) != 0x1e) || !bit(w, 21) || bit(w, 29) || sz == '?') return unknown(i);
     const bool sf = bit(w, 31);

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "app/ShortcutKeys.hpp"
 #include "app/Icons.hpp"
 #include "app/Theme.hpp"
 #include <fstream>
@@ -568,7 +569,7 @@ void EditorPanel::drawLineMenu(Document& doc) {
     Annotations& notes = workspace_.annotations();
     if (lineDoc_ == &doc && annotationAt(doc, line_, here)) {
         const Annotation* comment = notes.at(Annotation::Kind::Comment, here);
-        if (ImGui::MenuItem(notes.at(Annotation::Kind::Bookmark, here) ? "Remove bookmark" : "Add bookmark", "Ctrl+B"))
+        if (ImGui::MenuItem(notes.at(Annotation::Kind::Bookmark, here) ? "Remove bookmark" : "Add bookmark", shortcuts::label("toggle-bookmark").c_str()))
             notes.toggleBookmark(here);
         if (ImGui::MenuItem(comment ? "Edit comment..." : "Add comment...", ";")) comment_.open(notes, here);
         if (comment && ImGui::MenuItem("Remove comment")) notes.remove(comment->id);
@@ -742,15 +743,21 @@ void EditorPanel::processShortcuts(Document& doc) {
     ImGuiIO& io = ImGui::GetIO();
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return;
     FindState* f = findState(doc);
-    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F, false)) openFind(doc, *f);  // Ctrl+Shift+F: find in project
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_G, false)) openGoTo(doc);
-    if (f->open && !io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F3, false))
-        moveMatch(*f, io.KeyShift ? -1 : 1);
+    // The keys come from Settings > Keyboard (Editor). A bare key (no modifier) never fires while typing.
+    const auto key = [&](const char* id) {
+        const shortcuts::Chord c = shortcuts::active().chord(id);
+        const bool fkey = c.key.size() >= 2 && c.key[0] == 'F' && c.key[1] >= '0' && c.key[1] <= '9';
+        return (c.ctrl || c.alt || fkey || !io.WantTextInput) && shortcuts::pressed(c);
+    };
+    if (key("editor-find")) openFind(doc, *f);
+    if (key("editor-goto-line")) openGoTo(doc);
+    if (f->open && key("editor-find-next")) moveMatch(*f, 1);
+    if (f->open && key("editor-find-previous")) moveMatch(*f, -1);
     if (lineDoc_ == &doc && !doc.isEditing() && !io.WantTextInput) {
         Annotation here;
         if (annotationAt(doc, line_, here)) {
-            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_B, false)) workspace_.annotations().toggleBookmark(here);
-            if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Semicolon, false)) comment_.open(workspace_.annotations(), here);
+            if (shortcuts::pressed("toggle-bookmark")) workspace_.annotations().toggleBookmark(here);
+            if (shortcuts::pressed("add-comment")) comment_.open(workspace_.annotations(), here);
         }
     }
 }

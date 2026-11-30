@@ -32,7 +32,7 @@ public class Gen { public static void main(String[] a) throws Exception {
 
 EXPECT = """
 public class Expect { public static void main(String[] a) throws Exception {
-  String[][] calls = {{"exceptions","12"},{"exceptions","x"},{"reflect","abc"},{"gcm","attack at dawn"},{"rsa","hello rsa"},{"objects","hello"},{"oaep","padded"},{"numbers","abcdef"},{"collections","b,a,c,a,b,d,a"}};
+  String[][] calls = {{"exceptions","12"},{"exceptions","x"},{"reflect","abc"},{"gcm","attack at dawn"},{"rsa","hello rsa"},{"objects","hello"},{"oaep","padded"},{"numbers","abcdef"},{"collections","b,a,c,a,b,d,a"},{"libraries","héllo"}};
   for (String[] c : calls) System.out.println(c[0] + "\\t" + c[1] + "\\t" + EmuFix.class.getMethod(c[0], String.class).invoke(null, c[1]));
 }}
 """

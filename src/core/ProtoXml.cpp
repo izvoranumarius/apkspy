@@ -1,5 +1,6 @@
 #include "core/ProtoXml.hpp"
 #include <algorithm>
+#include <tuple>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -74,6 +75,7 @@ struct Element {
     std::string ns, name;
     std::vector<Attr> attrs;
     std::vector<Element> children;
+    bool isText = false;  // a text node (XmlNode.text): `name` holds the text
 };
 
 bool parseElement(const uint8_t* p, size_t n, Element& e, int depth) {
@@ -108,20 +110,26 @@ bool parseElement(const uint8_t* p, size_t n, Element& e, int depth) {
                     std::vector<Field> item;
                     if (!readFields(x.data, x.size, item)) return false;
                     for (const Field& it : item) {
-                        if (it.number == 1 && it.wire == 2) {  // ref
+                        if (it.number == 1 && it.wire == 2) {  // ref: type (1 = ATTRIBUTE, a ?attr reference), id
                             std::vector<Field> r;
                             if (!readFields(it.data, it.size, r)) return false;
+                            bool attribute = false;
                             for (const Field& rf : r)
-                                if (rf.number == 2 && rf.wire == 0) {
-                                    at.type = 1;
-                                    at.data = static_cast<uint32_t>(rf.value);
-                                    at.typed = true;
-                                }
+                                if (rf.number == 1 && rf.wire == 0) attribute = rf.value == 1;
+                            at.type = attribute ? 2 : 1;
+                            at.data = 0;
+                            at.typed = true;
+                            for (const Field& rf : r)
+                                if (rf.number == 2 && rf.wire == 0) at.data = static_cast<uint32_t>(rf.value);
                         } else if (it.number == 7 && it.wire == 2) {  // prim
                             std::vector<Field> pr;
                             if (!readFields(it.data, it.size, pr)) return false;
                             for (const Field& pf : pr) {
-                                if (pf.number == 6 && pf.wire == 0) at.type = 0x10, at.data = static_cast<uint32_t>(pf.value), at.typed = true;
+                                if (pf.number == 1 && pf.wire == 2) at.type = 0, at.data = 0, at.typed = true;       // @null
+                                else if (pf.number == 2 && pf.wire == 2) at.type = 0, at.data = 1, at.typed = true;  // @empty
+                                else if (pf.number >= 9 && pf.number <= 12 && pf.wire == 0)  // colour: argb8, rgb8, argb4, rgb4
+                                    at.type = static_cast<uint8_t>(0x1c + (pf.number - 9)), at.data = static_cast<uint32_t>(pf.value), at.typed = true;
+                                else if (pf.number == 6 && pf.wire == 0) at.type = 0x10, at.data = static_cast<uint32_t>(pf.value), at.typed = true;
                                 else if (pf.number == 7 && pf.wire == 0) at.type = 0x11, at.data = static_cast<uint32_t>(pf.value), at.typed = true;
                                 else if (pf.number == 8 && pf.wire == 0) at.type = 0x12, at.data = pf.value ? 0xffffffffu : 0u, at.typed = true;
                                 else if (pf.number == 3 && pf.wire == 5) at.type = 4, at.data = static_cast<uint32_t>(pf.value), at.typed = true;
@@ -144,6 +152,11 @@ bool parseElement(const uint8_t* p, size_t n, Element& e, int depth) {
                     Element child;
                     if (!parseElement(x.data, x.size, child, depth + 1)) return false;
                     e.children.push_back(std::move(child));
+                } else if (x.number == 2 && x.wire == 2) {  // text
+                    Element text;
+                    text.isText = true;
+                    text.name = str(x);
+                    e.children.push_back(std::move(text));
                 }
         }
     }
@@ -177,12 +190,17 @@ struct Writer {
 };
 
 void collectNames(const Element& e, Writer& w, std::map<std::string, uint32_t>& ids) {
+    if (e.isText) return;
     for (const Attr& a : e.attrs)
         if (a.resourceId && !ids.count(a.name)) ids[a.name] = a.resourceId;
     for (const Element& c : e.children) collectNames(c, w, ids);
 }
 
 void collectStrings(const Element& e, Writer& w) {
+    if (e.isText) {
+        w.add(e.name);
+        return;
+    }
     for (const auto& d : e.declarations) w.add(d.first), w.add(d.second);
     w.ref(e.ns), w.add(e.name);
     for (const Attr& a : e.attrs) {
@@ -193,6 +211,11 @@ void collectStrings(const Element& e, Writer& w) {
 }
 
 void writeElement(const Element& e, Writer& w) {
+    if (e.isText) {  // CDATA chunk: the text, and an untyped value
+        w.u16(0x0104), w.u16(16), w.u32(28), w.u32(1), w.u32(0xffffffffu);
+        w.u32(w.add(e.name)), w.u16(8), w.out.push_back(0), w.out.push_back(0), w.u32(0);
+        return;
+    }
     for (const auto& d : e.declarations) {
         w.u16(0x0100), w.u16(16), w.u32(24), w.u32(1), w.u32(0xffffffffu);
         w.u32(w.add(d.first)), w.u32(w.add(d.second));
@@ -385,11 +408,15 @@ bool parseItem(const Field& f, const Strings& global, ResValue& out) {
     for (const Field& it : item) {
         std::vector<Field> inner;
         if (it.wire != 2 || !readFields(it.data, it.size, inner)) continue;
-        if (it.number == 1) {  // ref
-            out = {0x01, referenceId(it)}, have = true;
+        if (it.number == 1) {  // ref: a ?attr reference when its type is ATTRIBUTE (1)
+            bool attribute = false;
+            for (const Field& r : inner)
+                if (r.number == 1 && r.wire == 0) attribute = r.value == 1;
+            out = {static_cast<uint8_t>(attribute ? 0x02 : 0x01), referenceId(it)}, have = true;
         } else if (it.number == 6) {  // id: an @+id/ name, which holds "false"
             out = {0x12, 0}, have = true;
         } else if (it.number >= 2 && it.number <= 5) {  // str, raw_str, styled_str (plain text), file (its path)
+            out = {0x03, global("")}, have = true;  // proto3 leaves an empty string out
             for (const Field& r : inner)
                 if (r.number == 1 && r.wire == 2) out = {0x03, global(str(r))}, have = true;
         } else if (it.number == 7) {  // prim
@@ -421,18 +448,25 @@ bool parseCompound(const Field& f, const Strings& global, ResData& out) {
         if (k.number == 3) return false;
         out.complex = true;
         uint32_t index = 0;
+        // attr range: proto3 leaves a zero min_int / max_int out, so an absent one is 0; aapt2 writes ATTR_MIN / ATTR_MAX
+        // only when they narrow the range (not INT_MIN / INT_MAX).
+        uint32_t minInt = 0, maxInt = 0;
         for (const Field& e : body) {
-            if (k.number == 1) {  // attr: format_flags = 1, symbol = 4 { name = 3, value = 4 }
+            if (k.number == 1) {  // attr: format_flags = 1, min_int = 2, max_int = 3, symbol = 4 { name = 3, value = 4, type = 5 }
                 if (e.number == 1 && e.wire == 0) out.bag.push_back({0x01000000u, {0x10, static_cast<uint32_t>(e.value)}});
+                if (e.number == 2 && e.wire == 0) minInt = static_cast<uint32_t>(e.value);
+                if (e.number == 3 && e.wire == 0) maxInt = static_cast<uint32_t>(e.value);
                 if (e.number != 4 || e.wire != 2) continue;
                 std::vector<Field> sym;
                 readFields(e.data, e.size, sym);
                 uint32_t name = 0, value = 0;
+                uint8_t type = 0x10;  // as the value was written: decimal or hex
                 for (const Field& s : sym) {
                     if (s.number == 3 && s.wire == 2) name = referenceId(s);
                     if (s.number == 4 && s.wire == 0) value = static_cast<uint32_t>(s.value);
+                    if (s.number == 5 && s.wire == 0 && s.value) type = static_cast<uint8_t>(s.value);
                 }
-                out.bag.push_back({name, {0x10, value}});
+                out.bag.push_back({name, {type, value}});
                 continue;
             }
             if (k.number == 2 && e.number == 1 && e.wire == 2) {  // style parent
@@ -458,18 +492,54 @@ bool parseCompound(const Field& f, const Strings& global, ResData& out) {
                 }
             }
             if (!have) continue;
-            if (k.number == 4) key = 0x02000000u | index++;
+            if (k.number == 4) key = 0x01000001u + index++;  // as aapt2 keys array items (ATTR_MIN + i)
             if (k.number == 5) {  // ZERO..OTHER -> ATTR_ZERO..ATTR_MANY, ATTR_OTHER
                 static const uint32_t ids[6] = {0x01000005, 0x01000006, 0x01000007, 0x01000008, 0x01000009, 0x01000004};
                 key = ids[std::min(arity, 5u)];
             }
             out.bag.push_back({key, value});
         }
-        if (k.number == 1 || k.number == 2)
+        if (k.number == 1) {  // aapt2 writes the format, min and max first, then the symbols in their declared order
+            const auto symbols = std::stable_partition(out.bag.begin(), out.bag.end(), [](const auto& x) { return (x.first & 0xffff0000u) == 0x01000000u; });
+            std::vector<std::pair<uint32_t, ResValue>> range;
+            if (minInt != 0x80000000u) range.push_back({0x01000001u, {0x10, minInt}});
+            if (maxInt != 0x7fffffffu) range.push_back({0x01000002u, {0x10, maxInt}});
+            out.bag.insert(symbols, range.begin(), range.end());
+        }
+        if (k.number == 2)  // style items by attribute id, as the framework's bag lookup expects
             std::stable_sort(out.bag.begin(), out.bag.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
         return true;
     }
     return false;
+}
+
+// The order aapt2 writes configurations in (ResTable_config::compare): mcc / mnc, locale, orientation / touchscreen /
+// density, input, screen size, sdk version, screen layout, ui mode, smallest width, screen size in dp.
+bool configBefore(const ConfigBytes& a, const ConfigBytes& b) {
+    const auto u32 = [](const ConfigBytes& c, size_t at) {
+        return static_cast<uint32_t>(c[at]) | static_cast<uint32_t>(c[at + 1]) << 8 | static_cast<uint32_t>(c[at + 2]) << 16 |
+               static_cast<uint32_t>(c[at + 3]) << 24;
+    };
+    // Locale: language and country as one packed (little-endian) word, as the framework compares them; then the
+    // script and the variant byte by byte.
+    const auto localeOf = [&](const ConfigBytes& c) {
+        return std::tuple<uint32_t, std::string, std::string>(u32(c, 8), std::string(c.begin() + 36, c.begin() + 40),
+                                                              std::string(c.begin() + 40, c.begin() + 48));
+    };
+    const uint32_t imsiA = u32(a, 4), imsiB = u32(b, 4);
+    if (imsiA != imsiB) return imsiA < imsiB;
+    if (localeOf(a) != localeOf(b)) return localeOf(a) < localeOf(b);
+    // screenType = orientation, touchscreen, density (the high half): density decides first among them.
+    const auto screenType = [&](const ConfigBytes& c) { return std::tuple<uint16_t, uint8_t, uint8_t>(static_cast<uint16_t>(c[14] | c[15] << 8), c[13], c[12]); };
+    if (screenType(a) != screenType(b)) return screenType(a) < screenType(b);
+    for (size_t at : {16u, 20u, 24u})  // input, screen size, version
+        if (u32(a, at) != u32(b, at)) return u32(a, at) < u32(b, at);
+    for (size_t at : {28u, 48u, 49u, 29u})  // screen layout, layout 2, colour mode, ui mode
+        if (a[at] != b[at]) return a[at] < b[at];
+    const auto u16 = [](const ConfigBytes& c, size_t at) { return static_cast<uint16_t>(c[at] | c[at + 1] << 8); };
+    if (u16(a, 30) != u16(b, 30)) return u16(a, 30) < u16(b, 30);  // smallest width
+    if (u32(a, 32) != u32(b, 32)) return u32(a, 32) < u32(b, 32);  // width / height in dp, one word
+    return a < b;
 }
 
 // aapt2 `Configuration` as the binary ResTable_config.
@@ -653,6 +723,7 @@ bool toArsc(const std::vector<uint8_t>& pb, std::vector<uint8_t>& arsc, std::str
                 if (v.first != defaultConfig) others.insert(v.first);
         std::vector<ConfigBytes> configs{defaultConfig};
         configs.insert(configs.end(), others.begin(), others.end());
+        std::stable_sort(configs.begin() + 1, configs.end(), configBefore);
         for (const ConfigBytes& config : configs) {
             const size_t at = chunks.out.size();
             chunks.u16(0x0201), chunks.u16(84), chunks.u32(0), chunks.out.push_back(static_cast<uint8_t>(typeId)), chunks.out.push_back(0), chunks.u16(0), chunks.u32(count);

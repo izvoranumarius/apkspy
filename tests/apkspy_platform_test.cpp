@@ -34,6 +34,7 @@
 #include "core/ProtoXml.hpp"
 #include "analysis/Mapping.hpp"
 #include "analysis/Insights.hpp"
+#include "analysis/JniTrace.hpp"
 #include "core/ResourceTable.hpp"
 #include "analysis/AnalysisService.hpp"
 #include "analysis/Abi.hpp"
@@ -53,6 +54,7 @@
 #include "core/ApkArchive.hpp"
 #include "core/Bundle.hpp"
 #include "app/Shortcuts.hpp"
+#include "app/SystemTheme.hpp"
 #include "core/Process.hpp"
 #include "core/Project.hpp"
 #include "core/ScriptRunner.hpp"
@@ -4500,6 +4502,33 @@ static std::vector<uint8_t> buildJniElf(bool relr) {
     return e.b;
 }
 
+static void testSystemTheme() {
+    std::printf("== system light / dark setting ==\n");
+    using namespace systemtheme::parse;
+    // The XDG desktop portal (dbus-send --print-reply=literal), as GNOME and KDE answer it.
+    CHECK(portalReply("   variant       variant          uint32 1\n") == 1, "portal: 1 prefers dark");
+    CHECK(portalReply("   variant       variant          uint32 2\n") == 0, "portal: 2 prefers light");
+    CHECK(portalReply("   variant       variant          uint32 0\n") == -1 && portalReply("") == -1 &&
+              portalReply("Error org.freedesktop.DBus.Error.ServiceUnknown") == -1,
+          "portal: no preference, no portal");
+    CHECK(gnomeColorScheme("'prefer-dark'\n") == 1 && gnomeColorScheme("'prefer-light'\n") == 0 && gnomeColorScheme("'default'\n") == -1 &&
+              gnomeColorScheme("") == -1,
+          "GNOME color-scheme");
+    CHECK(gtkThemeName("'Adwaita-dark'\n") == 1 && gtkThemeName("Yaru:dark") == 1 && gtkThemeName("'Adwaita'\n") == 0 && gtkThemeName("  ") == -1,
+          "GTK theme names");
+    CHECK(kdeGlobals("[General]\nColorScheme=BreezeDark\n") == 1 && kdeGlobals("[General]\nColorScheme=BreezeLight\n") == 0, "KDE scheme name");
+    CHECK(kdeGlobals("[General]\nColorScheme=MyScheme\n[Colors:Window]\nBackgroundNormal=35,38,41\n") == 1 &&
+              kdeGlobals("[Colors:Window]\nBackgroundNormal=239,240,241\n") == 0,
+          "KDE window background decides for a scheme of any name");
+    CHECK(kdeGlobals("") == -1 && kdeGlobals("[KDE]\nSingleClick=false\n") == -1, "KDE: nothing said");
+    CHECK(appleInterfaceStyle("Dark") == 1 && appleInterfaceStyle(nullptr) == 0 && appleInterfaceStyle("Light") == 0, "macOS AppleInterfaceStyle");
+    CHECK(std::string(systemtheme::presetFor(1)) == "dark-modern" && std::string(systemtheme::presetFor(0)) == "light" &&
+              std::string(systemtheme::presetFor(-1)).empty(),
+          "preset for each answer");
+    const int now = systemtheme::prefersDark();
+    CHECK(now >= -1 && now <= 1, ("this machine answers " + std::to_string(now)).c_str());
+}
+
 static void testShortcuts() {
     std::printf("== shortcuts ==\n");
     using namespace shortcuts;
@@ -4550,6 +4579,58 @@ static void testShortcuts() {
     Map j;
     j.load(junk);
     CHECK(j.label("settings") == "Ctrl+," && !j.isCustom("settings"), "an unparsable value falls back to the default");
+
+    // The editor, decompiler, debugger, zoom and workspace keys are in the table too.
+    Map k;
+    CHECK(k.label("editor-find") == "Ctrl+F" && k.label("editor-goto-line") == "Ctrl+G" && k.label("editor-find-next") == "F3" &&
+              k.label("editor-find-previous") == "Shift+F3" && k.label("toggle-bookmark") == "Ctrl+B" && k.label("add-comment") == ";",
+          "editor key defaults");
+    CHECK(k.label("decompiler-rename") == "N" && k.label("decompiler-retype") == "Y", "decompiler key defaults (bare letters)");
+    CHECK(k.label("debug-resume") == "F9" && k.label("debug-pause") == "F12" && k.label("debug-step-into") == "F7" &&
+              k.label("debug-step-over") == "F8" && k.label("debug-step-out") == "Shift+F8" && k.label("debug-run-to-return") == "Ctrl+F9",
+          "debugger key defaults");
+    CHECK(k.label("zoom-in") == "Ctrl+=" && k.label("zoom-out") == "Ctrl+-" && k.label("zoom-reset") == "Ctrl+0" &&
+              k.label("workspace-1") == "Ctrl+1" && k.label("workspace-9") == "Ctrl+9" && k.label("script-run") == "F5" &&
+              k.label("toggle-drawer") == "Ctrl+J",
+          "zoom, workspace, drawer and script defaults");
+    std::set<std::string> seen;
+    bool unique = true;
+    for (const Action& a : actions()) unique &= seen.insert(format(k.chord(a.id))).second;
+    CHECK(unique, "no two default chords collide");
+    Chord bareK;
+    CHECK(parse("K", bareK, true) && !bareK.ctrl && bareK.key == "K" && !parse("K", bareK), "a bare letter parses only where allowed");
+    CHECK(k.set("decompiler-rename", bareK, conflict) && k.label("decompiler-rename") == "K", "a bare key on a listing action");
+    CHECK(!k.set("editor-find", bareK, conflict) && conflict.empty() && k.label("editor-find") == "Ctrl+F",
+          "a bare key on an action that fires while typing is refused");
+    Chord ctrlB;
+    parse("Ctrl+B", ctrlB);
+    CHECK(!k.set("zoom-reset", ctrlB, conflict) && conflict == "toggle-bookmark", "conflicts are checked across groups");
+    Chord f10;
+    parse("F10", f10);
+    CHECK(k.set("debug-step-over", f10, conflict) && k.label("debug-step-over") == "F10", "a debugger key rebinds");
+    Chord zoomTwo;
+    parse("Ctrl+Shift+Z", zoomTwo);
+    CHECK(k.set("workspace-2", zoomTwo, conflict), "a workspace key rebinds");
+    Settings ks;
+    k.save(ks);
+    CHECK(ks.getString("shortcut.decompiler-rename") == "K" && ks.getString("shortcut.debug-step-over") == "F10" &&
+              ks.getString("shortcut.workspace-2") == "Ctrl+Shift+Z",
+          "the new keys are saved as overrides");
+    Map kl;
+    kl.load(ks);
+    CHECK(kl.label("decompiler-rename") == "K" && kl.label("debug-step-over") == "F10" && kl.label("workspace-2") == "Ctrl+Shift+Z" &&
+              kl.label("editor-find") == "Ctrl+F",
+          "the new keys round-trip through the settings file");
+    Settings bareBad;  // a hand-edited bare letter on an action that may not have one
+    bareBad.set("shortcut.editor-goto-line", "G");
+    Map bb;
+    bb.load(bareBad);
+    CHECK(bb.label("editor-goto-line") == "Ctrl+G", "a bare key in the file is ignored where it is not allowed");
+    CHECK(&active() != &k, "the active map defaults to the built-in table");
+    setActive(&kl);
+    CHECK(active().label("debug-step-over") == "F10", "the panels read the map the application sets");
+    setActive(nullptr);
+    CHECK(active().label("debug-step-over") == "F8", "unset: the defaults again");
 }
 
 // A DEX with one class, LSw;, and two static methods that switch over a string the way compilers
@@ -4559,7 +4640,7 @@ static void testShortcuts() {
 // f: "a" -> 3, "b" -> 4, else 7.   g: "a" -> 5, "b" -> 6, else 0.
 static std::vector<uint8_t> buildStringSwitchDex() {
     const std::vector<std::string> strings = {"I", "IL", "LSw;", "Ljava/lang/Object;", "Ljava/lang/String;", "Z", "ZL",
-                                              "a", "b",  "equals", "f", "g", "hashCode"};
+                                              "a", "b",  "equals", "f", "g", "h", "hashCode", "k"};
     Buf d;
     d.b.resize(0x70, 0);
     std::memcpy(d.b.data(), "dex\n035\0", 8);
@@ -4577,8 +4658,10 @@ static std::vector<uint8_t> buildStringSwitchDex() {
     const size_t methodIdsOff = d.b.size();
     d.u16(1), d.u16(1), d.u32(10);  // M0 LSw;.f(String)I
     d.u16(1), d.u16(1), d.u32(11);  // M1 LSw;.g(String)I
-    d.u16(3), d.u16(2), d.u32(9);   // M2 String.equals(Object)Z
-    d.u16(3), d.u16(0), d.u32(12);  // M3 String.hashCode()I
+    d.u16(1), d.u16(1), d.u32(12);  // M2 LSw;.h(String)I
+    d.u16(1), d.u16(1), d.u32(14);  // M3 LSw;.k(String)I
+    d.u16(3), d.u16(2), d.u32(9);   // M4 String.equals(Object)Z
+    d.u16(3), d.u16(0), d.u32(13);  // M5 String.hashCode()I
     const size_t classDefsOff = d.b.size();
     d.u32(1), d.u32(1), d.u32(2), d.u32(0), d.u32(DexFile::kNoIndex), d.u32(0);
     const size_t classDataPatch = d.b.size();
@@ -4595,10 +4678,10 @@ static std::vector<uint8_t> buildStringSwitchDex() {
     d.put32(p2Params, static_cast<uint32_t>(d.b.size()));
     d.u32(1), d.u16(2), d.u16(0);  // (Object)
     d.align(4);
-    const auto codeItem = [&](const std::vector<uint16_t>& insns) {
+    const auto codeItem = [&](const std::vector<uint16_t>& insns, uint16_t registers = 3) {
         d.align(4);
         const uint32_t off = static_cast<uint32_t>(d.b.size());
-        d.u16(3), d.u16(1), d.u16(2), d.u16(0), d.u32(0), d.u32(static_cast<uint32_t>(insns.size()));
+        d.u16(registers), d.u16(1), d.u16(2), d.u16(0), d.u32(0), d.u32(static_cast<uint32_t>(insns.size()));
         for (uint16_t u : insns) d.u16(u);
         return off;
     };
@@ -4609,18 +4692,18 @@ static std::vector<uint8_t> buildStringSwitchDex() {
     // --- f: the index form ---
     std::vector<uint16_t> f = {
         0xF012,                          // u0  const/4 v0, -1              (the index, "no match")
-        0x106e, 0x0003, 0x0002,          // u1  invoke-virtual {v2}, String.hashCode()I
+        0x106e, 0x0005, 0x0002,          // u1  invoke-virtual {v2}, String.hashCode()I
         0x010a,                          // u4  move-result v1
         0x012c, 33, 0,                   // u5  sparse-switch v1, payload (u38)
         0x1428,                          // u8  goto join (u28)
         0x011a, 7,                       // u9  const-string v1, "a"
-        0x206e, 0x0002, 0x0012,          // u11 invoke-virtual {v2, v1}, String.equals
+        0x206e, 0x0004, 0x0012,          // u11 invoke-virtual {v2, v1}, String.equals
         0x010a,                          // u14 move-result v1
         0x0138, 13,                      // u15 if-eqz v1, join
         0x0012,                          // u17 const/4 v0, 0
         0x0a28,                          // u18 goto join
         0x011a, 8,                       // u19 const-string v1, "b"
-        0x206e, 0x0002, 0x0012,          // u21 invoke-virtual {v2, v1}, String.equals
+        0x206e, 0x0004, 0x0012,          // u21 invoke-virtual {v2, v1}, String.equals
         0x010a,                          // u24 move-result v1
         0x0138, 3,                       // u25 if-eqz v1, join
         0x1012,                          // u27 const/4 v0, 1
@@ -4637,17 +4720,17 @@ static std::vector<uint8_t> buildStringSwitchDex() {
     const uint32_t fCode = codeItem(f);
     // --- g: the direct form ---
     std::vector<uint16_t> g = {
-        0x106e, 0x0003, 0x0002,          // u0  invoke-virtual {v2}, String.hashCode()I
+        0x106e, 0x0005, 0x0002,          // u0  invoke-virtual {v2}, String.hashCode()I
         0x010a,                          // u3  move-result v1
         0x012c, 26, 0,                   // u4  sparse-switch v1, payload (u30)
         0x1528,                          // u7  goto default (u28)
         0x011a, 7,                       // u8  const-string v1, "a"
-        0x206e, 0x0002, 0x0012,          // u10 invoke-virtual {v2, v1}, String.equals
+        0x206e, 0x0004, 0x0012,          // u10 invoke-virtual {v2, v1}, String.equals
         0x010a,                          // u13 move-result v1
         0x0138, 14,                      // u14 if-eqz v1, default
         0x5012, 0x000f,                  // u16 const/4 v0, 5; return v0
         0x011a, 8,                       // u18 const-string v1, "b"
-        0x206e, 0x0002, 0x0012,          // u20 invoke-virtual {v2, v1}, String.equals
+        0x206e, 0x0004, 0x0012,          // u20 invoke-virtual {v2, v1}, String.equals
         0x010a,                          // u23 move-result v1
         0x0138, 4,                       // u24 if-eqz v1, default
         0x6012, 0x000f,                  // u26 const/4 v0, 6; return v0
@@ -4656,15 +4739,78 @@ static std::vector<uint8_t> buildStringSwitchDex() {
     g.push_back(0x0200), g.push_back(2);  // u30 payload: keys 97, 98 -> u8, u18
     w32(g, 97), w32(g, 98), w32(g, 4), w32(g, 14);
     const uint32_t gCode = codeItem(g);
+    // --- h: R8's shape: the case strings and an index value hoisted into registers, the tests on a copy of the
+    // string, the index register reused (redefined in a body), and the index switch turned into "if (i == k)" tests ---
+    std::vector<uint16_t> h = {
+        0x5407,                          // u0  move-object v4, v5          (the copy the tests use)
+        0x011a, 7,                       // u1  const-string v1, "a"
+        0x021a, 8,                       // u3  const-string v2, "b"
+        0x1312,                          // u5  const/4 v3, 1
+        0x106e, 0x0005, 0x0005,          // u6  invoke-virtual {v5}, String.hashCode()I
+        0x000a,                          // u9  move-result v0
+        0x002c, 32, 0,                   // u10 sparse-switch v0, payload (u42)
+        0x1128,                          // u13 goto no-match (u30)
+        0x206e, 0x0004, 0x0014,          // u14 invoke-virtual {v4, v1}, String.equals
+        0x000a,                          // u17 move-result v0
+        0x0038, 12,                      // u18 if-eqz v0, no-match
+        0x0012,                          // u20 const/4 v0, 0
+        0x0a28,                          // u21 goto dispatch (u31)
+        0x206e, 0x0004, 0x0024,          // u22 invoke-virtual {v4, v2}, String.equals
+        0x000a,                          // u25 move-result v0
+        0x0038, 4,                       // u26 if-eqz v0, no-match
+        0x3001,                          // u28 move v0, v3                 (index 1, through the register)
+        0x0228,                          // u29 goto dispatch
+        0xF012,                          // u30 no-match: const/4 v0, -1
+        0x0038, 6,                       // u31 dispatch: if-eqz v0, body a (u37)
+        0x3032, 6,                       // u33 if-eq v0, v3, body b (u39)
+        0x7012, 0x000f,                  // u35 default: const/4 v0, 7; return v0
+        0x3312, 0x030f,                  // u37 body a: const/4 v3, 3; return v3
+        0x4012, 0x000f,                  // u39 body b: const/4 v0, 4; return v0
+        0x0000,                          // u41 nop (payload alignment)
+    };
+    h.push_back(0x0200), h.push_back(2);  // u42 payload: keys 97, 98 -> u14, u22
+    w32(h, 97), w32(h, 98), w32(h, 4), w32(h, 12);
+    const uint32_t hCode = codeItem(h, 6);
+    // --- k: D8 writing one test's result over the string's own register, and both cases sharing a body, so the
+    // index tests merge into "i == 0 || i == v2" ---
+    std::vector<uint16_t> k = {
+        0x1212,                          // u0  const/4 v2, 1
+        0x106e, 0x0005, 0x0003,          // u1  invoke-virtual {v3}, String.hashCode()I
+        0x000a,                          // u4  move-result v0
+        0x002c, 33, 0,                   // u5  sparse-switch v0, payload (u38)
+        0x1528,                          // u8  goto no-match (u29)
+        0x011a, 7,                       // u9  const-string v1, "a"
+        0x206e, 0x0004, 0x0013,          // u11 invoke-virtual {v3, v1}, String.equals
+        0x030a,                          // u14 move-result v3              (over the string)
+        0x0338, 14,                      // u15 if-eqz v3, no-match
+        0x0312,                          // u17 const/4 v3, 0
+        0x0c28,                          // u18 goto dispatch (u30)
+        0x011a, 8,                       // u19 const-string v1, "b"
+        0x206e, 0x0004, 0x0013,          // u21 invoke-virtual {v3, v1}, String.equals
+        0x000a,                          // u24 move-result v0
+        0x0038, 4,                       // u25 if-eqz v0, no-match
+        0x2301,                          // u27 move v3, v2
+        0x0228,                          // u28 goto dispatch
+        0xF312,                          // u29 no-match: const/4 v3, -1
+        0x0338, 6,                       // u30 dispatch: if-eqz v3, body (u36)
+        0x2332, 4,                       // u32 if-eq v3, v2, body
+        0x7012, 0x000f,                  // u34 default: const/4 v0, 7; return v0
+        0x5012, 0x000f,                  // u36 body: const/4 v0, 5; return v0
+    };
+    k.push_back(0x0200), k.push_back(2);  // u38 payload: keys 97, 98 -> u9, u19
+    w32(k, 97), w32(k, 98), w32(k, 4), w32(k, 14);
+    const uint32_t kCode = codeItem(k, 4);
     d.put32(classDataPatch, static_cast<uint32_t>(d.b.size()));
-    d.uleb(0), d.uleb(0), d.uleb(2), d.uleb(0);
+    d.uleb(0), d.uleb(0), d.uleb(4), d.uleb(0);
     d.uleb(0), d.uleb(0x9), d.uleb(fCode);  // f
     d.uleb(1), d.uleb(0x9), d.uleb(gCode);  // g
+    d.uleb(1), d.uleb(0x9), d.uleb(hCode);  // h
+    d.uleb(1), d.uleb(0x9), d.uleb(kCode);  // k
     d.put32(0x38, static_cast<uint32_t>(strings.size())), d.put32(0x3C, static_cast<uint32_t>(stringIdsOff));
     d.put32(0x40, 5), d.put32(0x44, static_cast<uint32_t>(typeIdsOff));
     d.put32(0x48, 3), d.put32(0x4C, static_cast<uint32_t>(protoIdsOff));
     d.put32(0x50, 0), d.put32(0x54, static_cast<uint32_t>(fieldIdsOff));
-    d.put32(0x58, 4), d.put32(0x5C, static_cast<uint32_t>(methodIdsOff));
+    d.put32(0x58, 6), d.put32(0x5C, static_cast<uint32_t>(methodIdsOff));
     d.put32(0x60, 1), d.put32(0x64, static_cast<uint32_t>(classDefsOff));
     d.put32(0x20, static_cast<uint32_t>(d.b.size()));
     return d.b;
@@ -4697,6 +4843,22 @@ static void testStringSwitch() {
     CHECK(has(g, "switch (arg0) {") && has(g, "case \"a\":") && has(g, "case \"b\":"), "direct form: one switch over the string");
     CHECK(has(g, "return 5;") && has(g, "return 6;") && has(g, "default:") && has(g, "return 0;"), "direct form: bodies and default");
     CHECK(!has(g, "hashCode") && !has(g, "equals") && !has(g, "goto"), "direct form: no hash, equals or goto left");
+
+    // R8: literals and the index value in registers, tests on a copy, the index switch as an if-chain.
+    const std::string hs = text("h");
+    CHECK(has(hs, "switch (arg0) {") && has(hs, "case \"a\":") && has(hs, "case \"b\":"), "R8 form: one switch over the string");
+    CHECK(has(hs, "return 3;") && has(hs, "return 4;") && has(hs, "default:") && has(hs, "return 7;"), "R8 form: bodies and default");
+    CHECK(!has(hs, "hashCode") && !has(hs, "equals") && !has(hs, "goto"), "R8 form: no hash, equals or goto left");
+    CHECK(hs.find("case \"a\":") < hs.find("return 3;") && hs.find("case \"b\":") < hs.find("return 4;") &&
+              hs.find("return 3;") < hs.find("case \"b\":"),
+          "R8 form: each string keeps its own body");
+    // D8: one result written over the string's register, the index tests merged into one condition.
+    const std::string ks = text("k");
+    CHECK(has(ks, "switch (arg0) {") && has(ks, "case \"a\":") && has(ks, "case \"b\":") && has(ks, "return 5;") && has(ks, "return 7;"),
+          "reused-register form: one switch, shared body and default");
+    CHECK(!has(ks, "hashCode") && !has(ks, "equals") && !has(ks, "goto"), "reused-register form: no hash, equals or goto left");
+    CHECK(ks.find("case \"b\":") < ks.find("return 5;") && ks.find("return 5;") < ks.find("default:"),
+          "reused-register form: both strings share the body");
 }
 
 static void testStringEncodings() {
@@ -5347,6 +5509,101 @@ static void testNativeTranslations() {
         CHECK(kernel.find("d16 = vld1_lane_u32(r5, d16, 0)") != std::string::npos && kernel.find("{d16[0]}") == std::string::npos,
               "ARM: a lane load is its arm_neon.h call, defining the register");
     }
+    // RegisterNatives tables in a real library: the SDK's librsjni registers RenderScript's natives from JNI_OnLoad.
+    for (const char* abi : {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}) {
+        std::ifstream in(fs::path(root + "/packaged/" + abi + "/librsjni.so"), std::ios::binary);
+        auto bytes = std::make_shared<std::vector<uint8_t>>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string err;
+        auto elf = bytes->empty() ? nullptr : ElfFile::parse(bytes, "librsjni.so", err);
+        if (!elf) continue;
+        const auto regs = elf->jniRegistrations();
+        size_t named = 0, signed_ = 0;
+        auto nc = NativeCode::build(elf, nullptr, err);
+        size_t onFunction = 0;
+        for (const auto& r : regs) {
+            named += r.name.rfind("n", 0) == 0 || r.name.rfind("rsn", 0) == 0;
+            signed_ += !r.signature.empty() && r.signature[0] == '(';
+            if (nc)
+                if (const auto* f = nc->functionAt(r.fnAddr); f && f->addr == r.fnAddr) ++onFunction;
+        }
+        if (std::getenv("RSJNI_DEBUG"))
+            for (const auto& r : regs) std::printf("    %s %s %s %llx\n", abi, r.name.c_str(), r.signature.c_str(), static_cast<unsigned long long>(r.fnAddr));
+        CHECK(regs.size() >= 60 && named == regs.size() && signed_ == regs.size() && onFunction == regs.size(),
+              (std::string(abi) + ": librsjni's RegisterNatives table, every entry a native method on a function (" + std::to_string(regs.size()) + " entries, " +
+               std::to_string(onFunction) + " on a function)").c_str());
+    }
+    // Multi-register vector loads, stores and moves, and the rest of the instructions the decompiler used to leave raw.
+    {
+        CHECK(a64(0x1e58a029) == "fcvtzs w9, d1, #24", ("scalar fixed point: " + a64(0x1e58a029)).c_str());
+        CHECK(a64(0x4f31fc42) == "fcvtzs v2.4s, v2.4s, #0xf", ("vector fixed point: " + a64(0x4f31fc42)).c_str());
+        CHECK(a64(0x0dff2020) == "ld4 {v0.b, v1.b, v2.b, v3.b}[0], [x1], #4", ("ld4 one lane: " + a64(0x0dff2020)).c_str());
+        const auto arm = [](uint32_t w) {
+            const uint8_t b[4] = {static_cast<uint8_t>(w), static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w >> 16), static_cast<uint8_t>(w >> 24)};
+            const arm32::Insn i = arm32::decode(b, 4, 0, false);
+            return i.mnemonic + " " + i.operands;
+        };
+        CHECK(arm(0xe7df1f9f) == "bfc r1, #31, #1", ("A32 bfc: " + arm(0xe7df1f9f)).c_str());
+        CHECK(arm(0xe6e10070) == "uxtab r0, r1, r0", ("A32 uxtab: " + arm(0xe6e10070)).c_str());
+        CHECK(arm(0xe06a1692) == "mls r10, r2, r6, r1", ("A32 mls: " + arm(0xe06a1692)).c_str());
+        CHECK(arm(0x0e7df1f9) == ".word 0x0e7df1f9 ", ("an unknown A32 word prints all eight digits: " + arm(0x0e7df1f9)).c_str());
+    }
+    const auto clean = [&](const NativeCode& nc, const char* what) {  // no raw multi-register or system instructions left
+        size_t raw = 0;
+        for (const auto& f : nc.functions()) {
+            if (f.kind == NativeCode::FunctionKind::Plt) continue;
+            for (const auto& l : decompiler::decompileNative(nc, f).lines)
+                for (const char* name : {"__ldrd(", "__strd(", "__stm(", "__vmov(", "__vnmul", "__vmsr(", "__movi(", "__ld4(", "__st4(", "__fcm",
+                                         "__fmaxp(", "__sys(", "__fldenv(", "__fnstenv(", "__cpuid(", "__ucvtf(", "__scvtf(", "__fcvtz"})
+                    raw += l.text.find(name) != std::string::npos;
+        }
+        CHECK(raw == 0, (std::string(what) + ": no raw vector moves or system instructions (" + std::to_string(raw) + " left)").c_str());
+    };
+    if (auto m = load(root + "/intermediates/armeabi-v7a/libm.so")) {
+        clean(*m, "ARM libm");
+        CHECK(decompiled(*m, "fesetenv").find("__builtin_arm_set_fpscr(") != std::string::npos, "ARM: vmsr fpscr is __builtin_arm_set_fpscr");
+    }
+    if (auto m = load(root + "/intermediates/arm64-v8a/libm.so")) {
+        clean(*m, "AArch64 libm");
+        CHECK(decompiled(*m, "tan").find(" * 16777216.0)") != std::string::npos, "AArch64: fcvtzs with fraction bits scales first");
+    }
+    if (auto c = load(root + "/intermediates/arm64-v8a/libc.so"))
+        CHECK(decompiled(*c, "memset").find("__asm__ volatile(\"sys #3, c7, c4, #1, %0\" : : \"r\"(") != std::string::npos,
+              "AArch64: dc zva stays an instruction, as GNU C inline assembly");
+    if (auto m = load(root + "/intermediates/x86/libm.so")) {
+        clean(*m, "i386 libm");
+        CHECK(decompiled(*m, "fesetexceptflag").find("__builtin_ia32_fnstenv(") != std::string::npos, "i386: fnstenv is its builtin");
+    }
+    if (auto b = load(blas + "/x86/libblasV8.so")) {
+        const std::string q = decompiled(*b, "Eigen::internal::queryCacheSizes(int&, int&, int&)");
+        CHECK(q.empty() || (q.find("__cpuidex(cpuid0, 0, 0)") != std::string::npos && q.find("ebx = cpuid0[1]") != std::string::npos),
+              "i386: cpuid fills four registers through __cpuidex");
+    }
+    // Indirect jumps that are not plain bounded tables: every one in the SDK's libraries now has a C form.
+    const auto noGoto = [&](const NativeCode& nc, const char* function, const char* expect, const char* what) {
+        const std::string text = decompiled(nc, function);
+        CHECK(!text.empty() && text.find("goto *") == std::string::npos && text.find(expect) != std::string::npos,
+              (std::string(what) + " (" + function + ")").c_str());
+    };
+    if (auto c = load(root + "/intermediates/arm64-v8a/libc.so")) {
+        noGoto(*c, "malloc", "return (*x1)(", "AArch64: a tail call through a pointer tested with cbnz");
+        noGoto(*c, "__vfwprintf", "switch (", "AArch64: a table whose address reaches the jump through register copies");
+    }
+    if (auto rs = load(root + "/packaged/arm64-v8a/libRSSupport.so")) {
+        noGoto(*rs, "rsdIntrinsicBlend_K", "if (w2 == 10) return blend_line_DST_ATOP(", "AArch64: a table of other functions becomes tail calls");
+        noGoto(*rs, "sub_b2e40", "switch (x5)", "AArch64: a jump into an unrolled run (Duff's device) is a switch");
+        noGoto(*rs, "rsdIntrinsicColorMatrix_int_K", "return (*", "AArch64: threaded code jumps on through the handler it loaded");
+    }
+    if (auto c = load(root + "/intermediates/armeabi-v7a/libc.so")) noGoto(*c, "sub_7d4a4", "return __gettimeofday(", "ARM: an interworking stub calls the function it names");
+    if (auto m = load(root + "/intermediates/armeabi-v7a/libm.so")) noGoto(*m, "lgamma_r", "switch (", "ARM: adr + ldr + add pc tables");
+    if (auto rs = load(root + "/packaged/armeabi-v7a/libRSSupport.so")) noGoto(*rs, "sub_82430", "switch (r5 >> 2)", "ARM: ldr r12, [pc, r5]; add pc, pc, r12");
+    if (auto c = load(root + "/intermediates/x86/libc.so")) {
+        noGoto(*c, "stpncpy", "switch (", "i386: tables addressed from __x86.get_pc_thunk.cx");
+        noGoto(*c, "vfork", "syscall(0xbe,", "i386: jmp ecx after pop ecx is a return");
+    }
+    if (auto c = load(root + "/intermediates/x86_64/libc.so")) {
+        noGoto(*c, "__svfscanf", "switch (", "x86-64: a table register set before another table's dispatch");
+        noGoto(*c, "_ZL18netdClientInitImplv", "return (*", "x86-64: a tail call through the pointer dlsym returned");
+    }
     if (auto m = load(root + "/intermediates/x86/libm.so")) {
         const std::string hypot = decompiled(*m, "hypotl");
         CHECK(hypot.find("sqrt((") != std::string::npos && hypot.find("__fld") == std::string::npos && hypot.find("__fstp") == std::string::npos,
@@ -5441,6 +5698,20 @@ static std::vector<uint8_t> buildProtoManifest() {
     return std::vector<uint8_t>(all.begin(), all.end());
 }
 
+// An aapt2 XmlNode for a compiled layout: <TextView android:textColor="?attr/0x01010036" android:background="#11000000">Hello</TextView>
+static std::vector<uint8_t> buildProtoLayout() {
+    const std::string ns = "http://schemas.android.com/apk/res/android";
+    const auto attr = [&](const std::string& name, uint32_t resId, const std::string& item) {
+        return pb::field(4, pb::field(1, ns) + pb::field(2, name) + pb::num(5, resId) + pb::field(6, item));
+    };
+    const std::string attrRef = pb::field(1, pb::num(1, 1) + pb::num(2, 0x01010036));  // Item.ref: type ATTRIBUTE
+    const std::string colour = pb::field(7, pb::num(9, 0x11000000));                  // Item.prim: color_argb8_value
+    const std::string text = pb::field(5, pb::field(2, "Hello"));                       // child XmlNode.text
+    const std::string decl = pb::field(1, pb::field(1, "android") + pb::field(2, ns));
+    const std::string all = pb::field(1, decl + pb::field(3, "TextView") + attr("textColor", 0x01010098, attrRef) + attr("background", 0x010100d4, colour) + text);
+    return std::vector<uint8_t>(all.begin(), all.end());
+}
+
 // An aapt2 ResourceTable: string/app_name = "AabApp", color/brand = #ff112233, string/home_label -> @string/app_name.
 static std::vector<uint8_t> buildProtoResources() {
     const auto idMsg = [](uint32_t v) { return pb::field(1, pb::num(1, v)); };
@@ -5516,6 +5787,54 @@ static void testAppBundle() {
         CHECK(!protoxml::toArsc({}, arsc, err) && !protoxml::toArsc({0xff, 0xff}, arsc, err), "empty or malformed resource tables are refused");
     }
 
+    // What aapt2 itself writes (checked by converting real APKs with `aapt2 convert --output-format proto` and comparing
+    // the result with the original table): empty strings, symbol value types, the attr range, array keys and the
+    // configuration order.
+    {
+        const auto text = [](const std::string& t) { return pb::field(2, t.empty() ? std::string() : pb::field(1, t)); };  // proto3 drops ""
+        const auto value = [&](const std::string& config, const std::string& v) { return pb::field(6, pb::field(1, config) + pb::field(2, v)); };
+        const auto entry = [&](uint32_t id, const std::string& name, const std::string& values) {
+            return pb::field(3, pb::field(1, pb::num(1, id)) + pb::field(2, name) + values);
+        };
+        const auto type = [&](uint32_t id, const std::string& name, const std::string& entries) {
+            return pb::field(3, pb::field(1, pb::num(1, id)) + pb::field(2, name) + entries);
+        };
+        const auto symbol = [](uint32_t id, uint32_t v, uint32_t t) { return pb::field(4, pb::field(3, pb::num(2, id)) + pb::num(4, v) + pb::num(5, t)); };
+        // attr/flags: flag symbols written in hex, min_int / max_int left at INT_MIN / INT_MAX; attr/count: min_int 0 (absent).
+        const std::string flagsAttr = pb::field(1, pb::num(1, 0x20000) + pb::num(2, 0xffffffff80000000ull) + pb::num(3, 0x7fffffff) +
+                                                       symbol(0x7f010000, 1, 0x11) + symbol(0x7f010001, 2, 0x11));
+        const std::string countAttr = pb::field(1, pb::num(1, 4) + pb::num(3, 0x7fffffff));
+        const std::string attrType = type(1, "attr", entry(0, "flags", value("", pb::field(5, flagsAttr))) + entry(1, "count", value("", pb::field(5, countAttr))));
+        const std::string strType = type(2, "string", entry(0, "blank", value("", pb::field(4, text("")))));
+        const std::string arr = pb::field(4, pb::field(1, pb::field(3, text("a"))) + pb::field(1, pb::field(3, text("b"))));
+        const std::string arrType = type(4, "array", entry(0, "letters", value("", pb::field(5, arr))));
+        // drawable/icon only in xhdpi (320) and mdpi (160), listed xhdpi first: the table puts mdpi first, as aapt2 does.
+        const auto file = [&](const std::string& path) { return pb::field(4, pb::field(5, pb::field(1, path))); };
+        const std::string drawType = type(5, "drawable", entry(0, "icon", value(pb::num(18, 320), file("res/drawable-xhdpi-v4/icon.png")) +
+                                                                             value(pb::num(18, 160), file("res/drawable-mdpi-v4/icon.png"))));
+        // ?attr reference as a resource value
+        const std::string attrRef = pb::field(4, pb::field(1, pb::num(1, 1) + pb::num(2, 0x7f010001)));
+        const std::string refType = type(6, "color", entry(0, "tint", value("", attrRef)));
+        const std::string pkg = pb::field(2, pb::field(1, pb::num(1, 0x7f)) + pb::field(2, "com.example.real") + attrType + strType + arrType + drawType + refType);
+        std::vector<uint8_t> arsc;
+        CHECK(protoxml::toArsc(std::vector<uint8_t>(pkg.begin(), pkg.end()), arsc, err), "aapt2-shaped resource table converts");
+        const auto table = ResourceTable::parse(arsc, err);
+        ResourceTable::Item it;
+        CHECK(table && table->lookup(0x7f020000, it) && it.value.empty() && it.configs == 1, "an empty default string is kept (proto3 leaves it out)");
+        CHECK(table && table->lookup(0x7f010000, it) && it.value == "{ format = 131072, @attr/flags = 0x1, @attr/count = 0x2 }",
+              ("flag symbols keep their hex type, no range when it is INT_MIN..INT_MAX: " + it.value).c_str());
+        CHECK(table && table->lookup(0x7f010001, it) && it.value == "{ format = 4, 0x01000001 = 0 }", ("an absent min_int is 0: " + it.value).c_str());
+        CHECK(table && table->lookup(0x7f040000, it) && it.value == "[a, b]", ("array: " + it.value).c_str());
+        // the array's keys, straight from the converted bytes: ATTR_MIN + i, as aapt2 writes them
+        const std::vector<uint8_t> key1 = {0x01, 0x00, 0x00, 0x01}, key2 = {0x02, 0x00, 0x00, 0x01};
+        CHECK(std::search(arsc.begin(), arsc.end(), key1.begin(), key1.end()) != arsc.end() &&
+                  std::search(arsc.begin(), arsc.end(), key2.begin(), key2.end()) != arsc.end(),
+              "array items keyed 0x01000001, 0x01000002");
+        CHECK(table && table->lookup(0x7f050000, it) && it.value == "res/drawable-mdpi-v4/icon.png" && it.configs == 2,
+              ("configurations in aapt2's order (density ascending): " + it.value).c_str());
+        CHECK(table && table->lookup(0x7f060000, it) && it.value.rfind("?", 0) == 0, ("a ?attr reference stays an attribute reference: " + it.value).c_str());
+    }
+
     // A bundle with a base module (code, native library, an asset) and a code-less feature module.
     const fs::path dir = fs::temp_directory_path() / "apkspy_aab_test";
     fs::remove_all(dir);
@@ -5528,6 +5847,8 @@ static void testAppBundle() {
                                      {"base/assets/readme.txt", {65, 66}},
                                      {"base/root/META-INF/x.txt", {1}},
                                      {"base/resources.pb", buildProtoResources()},
+                                     {"base/res/layout/main.xml", buildProtoLayout()},
+                                     {"base/res/raw/notes.xml", {'<', 'a', '/', '>'}},
                                      {"feature/manifest/AndroidManifest.xml", manifest},
                                      {"feature/res/raw/a.bin", {1}},
                                      {"BundleConfig.pb", {1}}}), "bundle written");
@@ -5544,6 +5865,15 @@ static void testAppBundle() {
         CHECK(apk.readEntry("resources.arsc", arscBytes) && ResourceTable::parse(arscBytes, tableError) != nullptr, "resources.arsc inside the module APK");
         CHECK(apk.readEntry("classes.dex", d2) && apk.readEntry("classes2.dex", d2) && apk.readEntry("lib/arm64-v8a/libx.so", so) &&
                   apk.readEntry("assets/readme.txt", asset) && apk.readEntry("META-INF/x.txt", root), "dex, libraries, assets and root files are in place");
+        // Compiled resource XML is protobuf in a bundle: it arrives as binary XML, with text, ?attr and colour values.
+        std::vector<uint8_t> layout, raw;
+        std::string layoutXml, layoutError;
+        CHECK(apk.readEntry("res/layout/main.xml", layout) && AxmlDecoder::looksLikeAxml(layout) && AxmlDecoder::decode(layout, layoutXml, layoutError),
+              "a res/ layout is converted to binary XML");
+        CHECK(layoutXml.find("?attr/0x01010036") != std::string::npos && layoutXml.find("#11000000") != std::string::npos,
+              ("?attr reference and colour attribute: " + layoutXml).c_str());
+        CHECK(layoutXml.find(">Hello<") != std::string::npos || layoutXml.find("Hello") != std::string::npos, "a text node survives");
+        CHECK(apk.readEntry("res/raw/notes.xml", raw) && raw == std::vector<uint8_t>({'<', 'a', '/', '>'}), "res/raw is copied as it is");
         AnalysisService service;
         const auto inv = service.nativeInventory(r.apks[0].path);
         CHECK(inv && inv->libs.size() == 1 && inv->dirs.front() == "arm64-v8a", "the module's native libraries are inventoried");
@@ -5689,6 +6019,7 @@ static std::vector<uint8_t> buildDecoderDex(std::string* expect1) {
 }
 
 #include "emu_fixture.inc"
+#include "jni_fixture.inc"
 
 // Java compiled by javac and d8: the interpreter against the host JVM, and the decompiler naming, nesting cleanup,
 // logging judgement and mapping export on ordinary compiler output.
@@ -5711,6 +6042,11 @@ static void testCompiledFixture() {
         }
         const emu::Outcome r = emu::runStatic(*a, m.front(), {emu::Arg::string(row[1])});
         CHECK(r.ok && r.text == row[2], (std::string(row[0]) + "(\"" + row[1] + "\") gives what the JVM gives, got '" + r.text + "' " + r.error).c_str());
+    }
+    if (const auto m = a->findMethodDefs("LEmuFix;", "androidOnly"); m.size() == 1) {  // Android classes: documented behaviour
+        const emu::Outcome r = emu::runStatic(*a, m.front(), {emu::Arg::string("ab?>")});
+        CHECK(r.ok && r.text == "falsetrue|false|ab?>,7,x|YWI/Pg==|YWI_Pg",
+              ("TextUtils and android.util.Base64 encoding, got '" + r.text + "' " + r.error).c_str());
     }
     if (const auto m = a->findMethodDefs("LEmuFix;", "uncaught"); m.size() == 1) {
         const emu::Outcome r = emu::runStatic(*a, m.front(), {emu::Arg::string("now")});
@@ -5739,11 +6075,29 @@ static void testCompiledFixture() {
     // Logging judgement.
     std::map<std::string, insights::Severity> verdicts;
     auto sites = a->logSites(100);
-    a->traceLogs(sites, insights::sensitiveName);
+    // The natives of UiFix, from a hand-assembled AArch64 library (tests/jni_fixture/make.py).
+    auto soBytes = std::make_shared<std::vector<uint8_t>>(std::begin(kJniFixtureSo), std::end(kJniFixtureSo));
+    std::string soErr;
+    auto soElf = ElfFile::parse(soBytes, "libfixture.so", soErr);
+    auto soCode = soElf ? NativeCode::build(soElf, nullptr, soErr) : nullptr;
+    CHECK(soCode && soCode->findFunction("Java_UiFix_secretLog"), ("the JNI fixture library loads: " + soErr).c_str());
+    jnitrace::Natives natives(soCode ? std::vector<std::shared_ptr<const NativeCode>>{soCode} : std::vector<std::shared_ptr<const NativeCode>>{});
+    const ApkAnalysis::NativeFacts logFacts = natives.facts("LUiFix;", "secretLog", "(Ljava/lang/String;)V", true);
+    CHECK(logFacts.found && logFacts.logged == std::vector<int>{0} && logFacts.implementation == "Java_UiFix_secretLog",
+          "JNI: the native logs its first Java argument");
+    const ApkAnalysis::NativeFacts keyFacts = natives.facts("LUiFix;", "nativeKey", "()Ljava/lang/String;", true);
+    CHECK(keyFacts.found && keyFacts.constants.size() == 1 && keyFacts.constants[0] == "demoKey0123456789abcd",
+          "JNI: the native returns a string constant");
+    a->traceLogs(sites, insights::sensitiveName,
+                 [&](const std::string& c, const std::string& n, const std::string& p, bool st) { return natives.facts(c, n, p, st); });
     std::map<std::string, std::string> reasons;
     for (const ApkAnalysis::LogSite& site : sites) {
+        if (site.callee == "LUiFix;->secretLog(Ljava/lang/String;)V") {  // a log site the native code makes
+            const insights::LogVerdict v = insights::judgeLog({site.messageConstant, site.constants, site.appended, site.calls, site.traced, site.flows});
+            reasons["native"] = std::string(insights::severityName(v.severity)) + ": " + v.reason;
+        }
         if (site.method.find("LUiFix;->flow") == 0 || site.method.find("LUiFix;->sink") == 0 || site.method.find("LUiFix;->later") == 0 ||
-            site.method.find("LUiFix;->dump") == 0) {
+            site.method.find("LUiFix;->dump") == 0 || site.method.find("LUiFix;->toNative") == 0 || site.method.find("LUiFix;->reflect") == 0) {
             const insights::LogVerdict v = insights::judgeLog({site.messageConstant, site.constants, site.appended, site.calls, site.traced, site.flows});
             reasons[site.constants.empty() ? "?" : site.constants.front()] = std::string(insights::severityName(v.severity)) + ": " + v.reason;
         }
@@ -5766,6 +6120,25 @@ static void testCompiledFixture() {
     CHECK(reasons["e"].find("high: logs the IMEI, kept in field other by LUiFix;->storeImei") == 0, ("traced through a setter: " + reasons["e"]).c_str());
     CHECK(reasons["f"].find("high: logs the IMSI") == 0, ("traced through a list filled by a helper: " + reasons["f"]).c_str());
     CHECK(reasons["g"].find("high: logs the phone number, kept in field bag by LUiFix;->later") == 0, ("traced through a list in a field: " + reasons["g"]).c_str());
+    // Across JNI: Java data that native code logs, and a constant native code returns into a Java log.
+    CHECK(reasons["native"].find("high: logs the device id, logged in native code by Java_UiFix_secretLog") == 0,
+          ("traced into native code that logs it: " + reasons["native"]).c_str());
+    CHECK(reasons["k"].find("logs \"demoKey0123456789abcd\", returned by native Java_UiFix_nativeKey") != std::string::npos,
+          ("traced from what native code returns: " + reasons["k"]).c_str());
+    // Through reflection with constant names: a platform source, and an app field.
+    CHECK(reasons["r"].find("high: logs the device id (by reflection)") == 0, ("traced through Method.invoke: " + reasons["r"]).c_str());
+    CHECK(reasons["s"].find("high: logs the device id, kept in field cached by LUiFix;->remember") == 0 && reasons["s"].find("(by reflection)") != std::string::npos,
+          ("traced through Field.get: " + reasons["s"]).c_str());
+    // The C data flow on its own: other ABIs name their arguments differently.
+    {
+        std::vector<int> logged, returned;
+        std::vector<std::string> constants;
+        jnitrace::Natives::follow({"r4 = (*(*(uint32_t *)r0 + 0x2a4))(r0, r2, 0);", "t1 = r4;", "__android_log_print(4, \"tag\", \"%s\", t1);",
+                                   "return r3;"},
+                                  {"r0", "r1", "r2", "r3"}, logged, returned, constants);
+        const std::vector<int> both = {0, 2};
+        CHECK(logged == both && returned == std::vector<int>{3} && constants.empty(), "JNI data flow over ARM C: logged and returned arguments");
+    }
 
     // Renames as a ProGuard mapping that reads back.
     size_t matched = 0;
@@ -6115,6 +6488,88 @@ static std::shared_ptr<ApkAnalysis> loadApkForDev(const std::string& path) {
 
 // Dev mode: --native <library.so> [stats | <function name or 0xaddr> [count]]: builds the code analysis of a standalone
 // library and prints how it went (used to look at real libraries by hand; not part of the test run).
+// Developer aid: --aab-check <app.apk> <app.aab> opens the bundle the way the app does (bundle::extract) and compares
+// the base APK it yields with the original APK: manifest, every resource of the table, every XML file under res/ and
+// the other files byte for byte. tests/aab_check/make.py builds such a bundle from an APK with the SDK's aapt2.
+static int devAabCheck(const std::string& apkPath, const std::string& aabPath) {
+    const std::string dest = pathutil::toUtf8(std::filesystem::temp_directory_path() / "apkspy-aab-check");
+    std::error_code ec;
+    std::filesystem::remove_all(pathutil::fromUtf8(dest), ec);
+    const bundle::Result r = bundle::extract(aabPath, dest);
+    if (!r.ok()) {
+        std::printf("extract failed: %s\n", r.error.c_str());
+        return 1;
+    }
+    ApkArchive a, b;
+    if (!a.open(apkPath) || !b.open(r.apks.front().path)) {
+        std::printf("cannot open\n");
+        return 1;
+    }
+    std::vector<uint8_t> ta, tb;
+    std::string err;
+    a.readEntry("resources.arsc", ta);
+    b.readEntry("resources.arsc", tb);
+    const auto ra = ResourceTable::parse(ta, err), rb = ResourceTable::parse(tb, err);
+    std::printf("resource tables: original %zu entries, from the bundle %zu\n", ra ? ra->size() : 0, rb ? rb->size() : 0);
+    size_t same = 0, missing = 0, differ = 0, shown = 0;
+    if (ra && rb) {
+        for (const std::string& type : ra->types())
+            for (const ResourceTable::Item& x : ra->list(type, "", SIZE_MAX)) {
+                ResourceTable::Item y;
+                if (!rb->lookup(x.id, y)) {
+                    if (missing++ < 6) std::printf("  missing 0x%08x %s/%s [%s] (%d configs)\n", x.id, x.type.c_str(), x.name.c_str(), x.value.c_str(), x.configs);
+                    continue;
+                }
+                if (x.type == y.type && x.name == y.name && x.value == y.value && x.complex == y.complex && x.configs == y.configs) {
+                    ++same;
+                } else {
+                    ++differ;
+                    if (shown++ < 12)
+                        std::printf("  0x%08x %s/%s: [%s] (%d configs) vs %s/%s [%s] (%d configs)\n", x.id, x.type.c_str(), x.name.c_str(),
+                                    x.value.c_str(), x.configs, y.type.c_str(), y.name.c_str(), y.value.c_str(), y.configs);
+                }
+            }
+    }
+    std::printf("resources: %zu identical, %zu differ, %zu missing\n", same, differ, missing);
+    // XML files (the manifest and res/**.xml): decoded text, each against its own table.
+    size_t xmlSame = 0, xmlDiffer = 0, xmlFailed = 0, filesSame = 0, filesDiffer = 0, filesMissing = 0;
+    shown = 0;
+    for (const auto& e : a.entries()) {
+        if (e.path.back() == '/' || e.path.rfind("META-INF/", 0) == 0 || e.path == "resources.arsc") continue;
+        std::vector<uint8_t> x, y;
+        if (!a.readEntry(e.path, x)) continue;
+        if (!b.readEntry(e.path, y)) {
+            ++filesMissing;
+            if (shown++ < 12) std::printf("  missing %s\n", e.path.c_str());
+            continue;
+        }
+        if (AxmlDecoder::looksLikeAxml(x)) {
+            std::string dx, dy, ex, ey;
+            const bool okx = AxmlDecoder::decode(x, dx, ex, ra.get()), oky = AxmlDecoder::decode(y, dy, ey, rb.get());
+            if (!okx || !oky) {
+                ++xmlFailed;
+                if (shown++ < 12) std::printf("  %s: decode %s\n", e.path.c_str(), oky ? "of the original failed" : ey.c_str());
+            } else if (dx == dy) {
+                ++xmlSame;
+            } else {
+                ++xmlDiffer;
+                if (shown++ < 12) {
+                    size_t at = 0;
+                    while (at < dx.size() && at < dy.size() && dx[at] == dy[at]) ++at;
+                    const size_t from = at > 60 ? at - 60 : 0;
+                    std::printf("  %s differs at %zu:\n    [%s]\n    [%s]\n", e.path.c_str(), at, dx.substr(from, 140).c_str(), dy.substr(from, 140).c_str());
+                }
+            }
+            continue;
+        }
+        if (x == y) ++filesSame;
+        else ++filesDiffer;
+    }
+    std::printf("xml: %zu identical, %zu differ, %zu failed; other files: %zu identical, %zu differ, %zu missing\n", xmlSame, xmlDiffer,
+                xmlFailed, filesSame, filesDiffer, filesMissing);
+    return 0;
+}
+
 static int devNative(const std::string& path, const std::string& what, size_t count) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return 1;
@@ -6152,6 +6607,21 @@ static int devNative(const std::string& path, const std::string& what, size_t co
             if (text.find(what.substr(7)) == std::string::npos || text.size() > 6000) continue;
             std::puts(text.c_str());
             if (++shown == 2) break;
+        }
+        return 0;
+    }
+    if (what == "c-goto") {  // every indirect goto the C decompiler leaves, with its function
+        for (const auto& f : nc->functions()) {
+            if (f.kind == NativeCode::FunctionKind::Plt) continue;
+            const decompiler::Output out = decompiler::decompileNative(*nc, f);
+            for (const auto& l : out.lines)
+                if (l.text.find("goto *") != std::string::npos) {
+                    std::string context;
+                    if (!l.addrs.empty())
+                        for (const auto& line : nc->disassemble(l.addrs.back() >= 24 ? l.addrs.back() - 24 : 0, l.addrs.back() + 4, 12))
+                            context += " | " + line.insn.mnemonic + " " + line.insn.operands;
+                    std::printf("%llx\t%s\t%s\t%s\n", static_cast<unsigned long long>(f.addr), f.name.c_str(), l.text.c_str(), context.c_str());
+                }
         }
         return 0;
     }
@@ -6282,6 +6752,7 @@ int main(int argc, char** argv) {
     // Unbuffered: when a test crashes, the sections printed so far are not lost with the buffer.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && std::string(argv[1]) == "--native") return devNative(argv[2], argc > 3 ? argv[3] : "stats", argc > 4 ? static_cast<size_t>(std::atoi(argv[4])) : 40);
+    if (argc == 4 && std::string(argv[1]) == "--aab-check") return devAabCheck(argv[2], argv[3]);
     if (argc == 4 && std::string(argv[1]) == "--decompile") return devDecompile(argv[2], argv[3]);
     if (const char* only = std::getenv("APKSPY_TEST_ONLY"); only && std::string(only) == "websocket") {
         testWebSocketCapture();
@@ -6352,6 +6823,7 @@ int main(int argc, char** argv) {
     testRepack();
     testFridaServer();
     testShortcuts();
+    testSystemTheme();
     testStringSwitch();
     testStringEncodings();
     testAbiIdentification();

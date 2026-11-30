@@ -99,7 +99,10 @@ struct Value {
 struct Obj {
     // List: java.util lists, and snapshots of a map's keys, values or entries. Map: maps and sets (`isSet`).
     // Iter: an iterator over a snapshot. Entry: a map entry (a = {key, value}).
-    enum Kind : uint8_t { Str, Arr, Builder, Dummy, Cipher, KeySpec, IvSpec, Digest, Error, Klass, Method, Box, Instance, OaepSpec, List, Map, Iter, Entry } kind = Dummy;
+    // Random: java.util.Random (a[0] the 48-bit seed). OutStream / InStream: the byte-array streams (a the bytes,
+    // pos the read position). Crc: java.util.zip.CRC32 (a[0] the value).
+    enum Kind : uint8_t { Str, Arr, Builder, Dummy, Cipher, KeySpec, IvSpec, Digest, Error, Klass, Method, Box, Instance, OaepSpec, List, Map, Iter, Entry,
+                          Random, OutStream, InStream, Crc } kind = Dummy;
     std::u16string s;
     std::vector<int64_t> a;
     char elem = 'I';  // B, C, I, S, Z, J
@@ -328,6 +331,9 @@ private:
     bool reflectionCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult);
     // Math, Float, Double, Long, Integer, Character and the boxes.
     bool numberCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult);
+    // Seeded Random, byte-array streams, CRC32, Base64 encoding, String.format, Charset, TextUtils, Kotlin's
+    // Intrinsics: deterministic library code decoders use.
+    bool utilityCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult);
     // java.util lists, maps, sets and their iterators.
     bool collectionCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult);
     bool sameKey(const Value& x, const Value& y) const;
@@ -654,6 +660,287 @@ std::vector<int64_t> Machine::elementsOf(const Value& v) const {
         return keys;
     }
     throw Stop{"this collection is not emulated"};
+}
+
+namespace {
+const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64(const std::vector<uint8_t>& in, bool urlSafe, bool padding) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); i += 3) {
+        const uint32_t n = static_cast<uint32_t>(in[i]) << 16 | (i + 1 < in.size() ? static_cast<uint32_t>(in[i + 1]) << 8 : 0u) |
+                           (i + 2 < in.size() ? in[i + 2] : 0u);
+        const size_t chars = in.size() - i >= 3 ? 4 : in.size() - i + 1;
+        for (size_t k = 0; k < 4; ++k) {
+            if (k < chars) {
+                char c = kBase64[(n >> (18 - 6 * k)) & 63];
+                if (urlSafe && c == '+') c = '-';
+                if (urlSafe && c == '/') c = '_';
+                out += c;
+            } else if (padding) {
+                out += '=';
+            }
+        }
+    }
+    return out;
+}
+
+uint32_t crc32Update(uint32_t crc, const std::vector<uint8_t>& bytes) {
+    crc = ~crc;
+    for (uint8_t b : bytes) {
+        crc ^= b;
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+}  // namespace
+
+bool Machine::utilityCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult) {
+    const size_t arrow = sig.find("->");
+    if (arrow == std::string::npos) return false;
+    const std::string cls = sig.substr(0, arrow), rest = sig.substr(arrow + 2);
+    const std::string name = rest.substr(0, rest.find('('));
+    hasResult = rest.back() != 'V';
+    const auto done = [&](Value v) { result = v; return true; };
+    const auto number = [&](int64_t n) { return done(Value{static_cast<int32_t>(n), -1}); };
+    const auto wide = [&](int64_t n) { return done(Value{n, -1}); };
+    const auto text = [&](const std::u16string& t) { return done(ref(newStr(t))); };
+    const auto bytesOf = [&](const Value& v) {
+        std::vector<uint8_t> out;
+        for (int64_t b : obj(v).a) out.push_back(static_cast<uint8_t>(b));
+        return out;
+    };
+    const auto byteArray = [&](const std::vector<uint8_t>& b) {
+        const int r = newArr('B', b.size());
+        for (size_t i = 0; i < b.size(); ++i) heap_[static_cast<size_t>(r)].a[i] = static_cast<int8_t>(b[i]);
+        return ref(r);
+    };
+    const auto range = [&](const Value& arr, size_t offAt, size_t lenAt) {
+        const std::vector<uint8_t> all = bytesOf(arr);
+        const int64_t off = static_cast<int32_t>(a.at(offAt).n), len = static_cast<int32_t>(a.at(lenAt).n);
+        if (off < 0 || len < 0 || static_cast<size_t>(off + len) > all.size()) throw Stop{"IndexOutOfBoundsException"};
+        return std::vector<uint8_t>(all.begin() + off, all.begin() + off + len);
+    };
+    const Obj::Kind kind = !a.empty() && a[0].ref >= 0 ? heap_[static_cast<size_t>(a[0].ref)].kind : Obj::Dummy;
+
+    // java.util.Random: the JDK's 48-bit linear congruential generator.
+    if (kind == Obj::Random) {
+        constexpr uint64_t kMul = 0x5DEECE66Dull, kMask = (1ull << 48) - 1;
+        const auto next = [&](int bits) {
+            uint64_t& seed = reinterpret_cast<uint64_t&>(obj(a[0]).a.at(0));
+            seed = (seed * kMul + 0xB) & kMask;
+            return static_cast<int32_t>(static_cast<int64_t>(seed) >> (48 - bits));
+        };
+        if (rest == "<init>()V") throw Stop{"new Random() without a seed is not reproducible"};
+        if (rest == "<init>(J)V" || rest == "setSeed(J)V") {
+            obj(a[0]).a.at(0) = static_cast<int64_t>((static_cast<uint64_t>(a.at(1).n) ^ kMul) & kMask);
+            return true;
+        }
+        if (rest == "nextInt()I") return number(next(32));
+        if (rest == "nextInt(I)I") {
+            const int32_t bound = static_cast<int32_t>(a.at(1).n);
+            if (bound <= 0) throw Stop{"IllegalArgumentException: bound must be positive"};
+            int32_t r = next(31);
+            const int32_t m = bound - 1;
+            if ((bound & m) == 0) return number(static_cast<int32_t>((static_cast<int64_t>(bound) * r) >> 31));
+            for (int32_t u = r; static_cast<int32_t>(static_cast<uint32_t>(u) - static_cast<uint32_t>(r = u % bound) + static_cast<uint32_t>(m)) < 0; u = next(31)) {
+            }
+            return number(r);
+        }
+        if (rest == "nextLong()J") {
+            const int64_t high = next(32);
+            return wide(static_cast<int64_t>(static_cast<uint64_t>(high) << 32) + next(32));
+        }
+        if (rest == "nextBoolean()Z") return number(next(1) != 0);
+        if (rest == "nextDouble()D") {
+            const int64_t high = next(26);
+            return wide(fromDouble(static_cast<double>((high << 27) + next(27)) * 0x1.0p-53));
+        }
+        if (rest == "nextFloat()F") return wide(fromFloat(static_cast<float>(next(24)) / static_cast<float>(1 << 24)));
+        if (rest == "nextBytes([B)V") {
+            const size_t n = obj(a.at(1)).a.size();
+            for (size_t i = 0; i < n;) {
+                int32_t rnd = next(32);
+                for (size_t k = std::min<size_t>(n - i, 4); k-- > 0; rnd >>= 8) obj(a[1]).a[i++] = static_cast<int8_t>(rnd);
+            }
+            return true;
+        }
+        return false;
+    }
+    // ByteArrayOutputStream / ByteArrayInputStream.
+    if (kind == Obj::OutStream) {
+        auto& data = obj(a[0]).a;
+        if (name == "<init>" || rest == "close()V" || rest == "flush()V") return true;
+        if (rest == "write(I)V") return data.push_back(static_cast<int8_t>(a.at(1).n)), ++cells_, true;
+        if (rest == "write([B)V" || rest == "write([BII)V" || rest == "writeBytes([B)V") {
+            const std::vector<uint8_t> b = rest == "write([BII)V" ? range(a.at(1), 2, 3) : bytesOf(a.at(1));
+            for (uint8_t x : b) obj(a[0]).a.push_back(static_cast<int8_t>(x));
+            cells_ += b.size();
+            return true;
+        }
+        if (rest == "toByteArray()[B") return done(byteArray(bytesOf(a[0])));
+        if (rest == "size()I") return number(static_cast<int64_t>(data.size()));
+        if (rest == "reset()V") return data.clear(), true;
+        if (rest == "toString()Ljava/lang/String;") {
+            std::string u8;
+            for (int64_t b : data) u8.push_back(static_cast<char>(b));
+            return text(toU16(u8));
+        }
+        return false;
+    }
+    if (kind == Obj::InStream) {
+        if (rest == "<init>([B)V" || rest == "<init>([BII)V") {
+            const std::vector<uint8_t> b = rest == "<init>([BII)V" ? range(a.at(1), 2, 3) : bytesOf(a.at(1));
+            Obj& self = obj(a[0]);
+            self.a.assign(b.begin(), b.end());
+            self.pos = 0;
+            return true;
+        }
+        Obj& self = obj(a[0]);
+        const size_t left = self.a.size() - std::min(self.pos, self.a.size());
+        if (rest == "read()I") return number(left ? static_cast<uint8_t>(self.a[self.pos++]) : -1);
+        if (rest == "available()I") return number(static_cast<int64_t>(left));
+        if (rest == "close()V") return true;
+        if (rest == "read([B)I" || rest == "read([BII)I") {
+            const size_t off = rest == "read([BII)I" ? static_cast<size_t>(a.at(2).n) : 0;
+            const size_t want = rest == "read([BII)I" ? static_cast<size_t>(a.at(3).n) : obj(a.at(1)).a.size();
+            if (off + want > obj(a.at(1)).a.size()) throw Stop{"IndexOutOfBoundsException"};
+            if (!want) return number(0);
+            if (!left) return number(-1);
+            const size_t n = std::min(want, left);
+            const std::vector<int64_t> chunk(self.a.begin() + static_cast<ptrdiff_t>(self.pos), self.a.begin() + static_cast<ptrdiff_t>(self.pos + n));
+            self.pos += n;
+            std::copy(chunk.begin(), chunk.end(), obj(a[1]).a.begin() + static_cast<ptrdiff_t>(off));
+            return number(static_cast<int64_t>(n));
+        }
+        if (rest == "skip(J)J") {
+            const size_t n = std::min<size_t>(static_cast<size_t>(std::max<int64_t>(0, a.at(1).n)), left);
+            self.pos += n;
+            return wide(static_cast<int64_t>(n));
+        }
+        return false;
+    }
+    if (kind == Obj::Crc) {
+        int64_t& v = obj(a[0]).a.at(0);
+        if (name == "<init>") return true;
+        if (rest == "update(I)V") return v = crc32Update(static_cast<uint32_t>(v), {static_cast<uint8_t>(a.at(1).n)}), true;
+        if (rest == "update([B)V") return v = crc32Update(static_cast<uint32_t>(v), bytesOf(a.at(1))), true;
+        if (rest == "update([BII)V") return v = crc32Update(static_cast<uint32_t>(v), range(a.at(1), 2, 3)), true;
+        if (rest == "getValue()J") return wide(static_cast<int64_t>(static_cast<uint32_t>(v)));
+        if (rest == "reset()V") return v = 0, true;
+        return false;
+    }
+    // Base64 encoding.
+    if (sig == "Ljava/util/Base64;->getEncoder()Ljava/util/Base64$Encoder;" || sig == "Ljava/util/Base64;->getUrlEncoder()Ljava/util/Base64$Encoder;") {
+        Obj o;
+        o.text = name == "getUrlEncoder" ? "url" : "basic";
+        return done(ref(add(std::move(o))));
+    }
+    if (cls == "Ljava/util/Base64$Encoder;" && (rest == "encodeToString([B)Ljava/lang/String;" || rest == "encode([B)[B")) {
+        const std::string e = base64(bytesOf(a.at(1)), obj(a.at(0)).text == "url", true);
+        if (name == "encode") return done(byteArray(std::vector<uint8_t>(e.begin(), e.end())));
+        return text(toU16(e));
+    }
+    if (sig == "Landroid/util/Base64;->encodeToString([BI)Ljava/lang/String;" || sig == "Landroid/util/Base64;->encode([BI)[B") {
+        const int flags = static_cast<int>(a.at(1).n);  // NO_PADDING 1, NO_WRAP 2, CRLF 4, URL_SAFE 8
+        std::string e = base64(bytesOf(a.at(0)), flags & 8, !(flags & 1));
+        if (!(flags & 2)) {  // lines of 76, each ended by \n (\r\n with CRLF)
+            const std::string eol = flags & 4 ? "\r\n" : "\n";
+            std::string wrapped;
+            for (size_t i = 0; i < e.size(); i += 76) wrapped += e.substr(i, 76) + eol;
+            e = wrapped;
+        }
+        if (name == "encode") return done(byteArray(std::vector<uint8_t>(e.begin(), e.end())));
+        return text(toU16(e));
+    }
+    // Charsets.
+    if (sig == "Ljava/nio/charset/Charset;->forName(Ljava/lang/String;)Ljava/nio/charset/Charset;" ||
+        sig == "Ljava/nio/charset/Charset;->defaultCharset()Ljava/nio/charset/Charset;") {
+        Obj o;
+        o.s = name == "forName" ? str(a.at(0)) : u"UTF-8";
+        return done(ref(add(std::move(o))));
+    }
+    // String.format: %s %d %x %X %c %b %% with flags 0 / - and a width.
+    if (sig == "Ljava/lang/String;->format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;") {
+        const std::u16string fmt = str(a.at(0));
+        const std::vector<int64_t> args = a.at(1).ref >= 0 ? obj(a[1]).a : std::vector<int64_t>();
+        std::u16string out;
+        size_t next = 0;
+        for (size_t i = 0; i < fmt.size(); ++i) {
+            if (fmt[i] != '%') {
+                out += fmt[i];
+                continue;
+            }
+            bool left = false, zero = false;
+            size_t j = i + 1;
+            for (; j < fmt.size() && (fmt[j] == '-' || fmt[j] == '0'); ++j) (fmt[j] == '-' ? left : zero) = true;
+            size_t width = 0;
+            for (; j < fmt.size() && fmt[j] >= '0' && fmt[j] <= '9'; ++j) width = width * 10 + (fmt[j] - '0');
+            if (j >= fmt.size()) throw Stop{"UnknownFormatConversionException"};
+            const char16_t conv = fmt[j];
+            i = j;
+            if (conv == '%') {
+                out += u'%';
+                continue;
+            }
+            if (next >= args.size()) throw Stop{"MissingFormatArgumentException"};
+            const Value v{0, static_cast<int>(args[next++]) - 1};
+            std::u16string piece;
+            const auto integral = [&]() -> int64_t {
+                const Obj& o = obj(v);
+                if (o.kind != Obj::Box || o.text == "F" || o.text == "D" || o.text == "Z") throw Stop{"IllegalFormatConversionException"};
+                return o.a.at(0);
+            };
+            if (conv == 's' || conv == 'S') piece = textOf(v);
+            else if (conv == 'd') piece = toU16(std::to_string(integral()));
+            else if (conv == 'x' || conv == 'X') {
+                const Obj& o = obj(v);
+                const int64_t n = integral();
+                piece = toU16(integerText(n, 16, o.text == "J" ? 64 : o.text == "S" ? 16 : o.text == "B" ? 8 : 32));
+                if (conv == 'X')
+                    for (char16_t& c : piece) c = static_cast<char16_t>(std::toupper(c));
+            } else if (conv == 'c') piece = std::u16string(1, static_cast<char16_t>(integral()));
+            else if (conv == 'b') piece = v.ref < 0 ? u"false" : obj(v).kind == Obj::Box && obj(v).text == "Z" ? (obj(v).a.at(0) ? u"true" : u"false") : u"true";
+            else throw Stop{"the format conversion %" + std::string(1, static_cast<char>(conv)) + " is not emulated"};
+            if (piece.size() < width) {
+                const std::u16string pad(width - piece.size(), zero && !left ? u'0' : u' ');
+                if (left) piece += pad;
+                else if (zero && !piece.empty() && piece[0] == '-') piece = u"-" + pad + piece.substr(1);
+                else piece = pad + piece;
+            }
+            out += piece;
+        }
+        return text(out);
+    }
+    // android.text.TextUtils.
+    if (cls == "Landroid/text/TextUtils;") {
+        if (rest == "isEmpty(Ljava/lang/CharSequence;)Z") return number(a.at(0).ref < 0 || str(a[0]).empty());
+        if (rest == "equals(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Z") {
+            if (a.at(0).ref == a.at(1).ref) return number(1);
+            if (a[0].ref < 0 || a[1].ref < 0) return number(0);
+            return number(str(a[0]) == str(a[1]));
+        }
+        if (rest == "join(Ljava/lang/CharSequence;[Ljava/lang/Object;)Ljava/lang/String;" ||
+            rest == "join(Ljava/lang/CharSequence;Ljava/lang/Iterable;)Ljava/lang/String;") {
+            const std::u16string sep = str(a.at(0));
+            std::u16string out;
+            const std::vector<int64_t> items = elementsOf(a.at(1));
+            for (size_t i = 0; i < items.size(); ++i) out += (i ? sep : u"") + textOf(Value{0, static_cast<int>(items[i]) - 1});
+            return text(out);
+        }
+        return false;
+    }
+    // Kotlin's null checks and equality.
+    if (cls == "Lkotlin/jvm/internal/Intrinsics;") {
+        if (name.rfind("check", 0) == 0) {
+            if (!a.empty() && a[0].ref < 0 && name.find("NotNull") != std::string::npos) throw Stop{"null pointer"};
+            hasResult = false;
+            return true;
+        }
+        if (rest == "areEqual(Ljava/lang/Object;Ljava/lang/Object;)Z") return number(sameKey(a.at(0), a.at(1)));
+        return false;
+    }
+    return false;
 }
 
 bool Machine::collectionCall(const std::string& sig, const std::vector<Value>& a, Value& result, bool& hasResult) {
@@ -1416,7 +1703,7 @@ Value Machine::sget(const DexFile& dex, uint32_t fieldIdx) {
         for (const auto& [box, type] : primitives)
             if (cls == box) return classObject(type);
     }
-    if (cls == "Ljava/nio/charset/StandardCharsets;") {
+    if (cls == "Ljava/nio/charset/StandardCharsets;" || cls == "Lkotlin/text/Charsets;") {
         Obj o;
         o.kind = Obj::Dummy;
         o.s = toU16(std::string(dex.fieldName(fieldIdx)));
@@ -1460,7 +1747,8 @@ Value Machine::libCall(const std::string& sig, const std::vector<Value>& a, bool
     hasResult = true;
     {
         Value result;
-        if (throwableCall(sig, a, result, hasResult) || collectionCall(sig, a, result, hasResult) || numberCall(sig, a, result, hasResult) ||
+        if (throwableCall(sig, a, result, hasResult) || collectionCall(sig, a, result, hasResult) || utilityCall(sig, a, result, hasResult) ||
+            numberCall(sig, a, result, hasResult) ||
             reflectionCall(sig, a, result, hasResult))
             return result;
         hasResult = true;
@@ -2069,6 +2357,10 @@ Value Machine::exec(const ApkAnalysis::MethodDef& m, const std::vector<Value>& a
             else if (A.findClass(t)) o.kind = Obj::Instance, o.text = t, ensureInit(t);
             else if (t == "Ljavax/crypto/spec/OAEPParameterSpec;") o.kind = Obj::OaepSpec;
             else if (t == "Ljava/security/spec/MGF1ParameterSpec;" || t == "Ljavax/crypto/spec/PSource$PSpecified;") o.kind = Obj::Dummy;
+            else if (t == "Ljava/util/Random;") o.kind = Obj::Random, o.a = {0};
+            else if (t == "Ljava/io/ByteArrayOutputStream;") o.kind = Obj::OutStream;
+            else if (t == "Ljava/io/ByteArrayInputStream;") o.kind = Obj::InStream;
+            else if (t == "Ljava/util/zip/CRC32;") o.kind = Obj::Crc, o.a = {0};
             else if (t == "Ljava/util/ArrayList;" || t == "Ljava/util/LinkedList;" || t == "Ljava/util/Vector;" || t == "Ljava/util/ArrayDeque;" ||
                      t == "Ljava/util/Stack;" || t == "Ljava/util/concurrent/CopyOnWriteArrayList;")
                 o.kind = Obj::List, o.text = t;
@@ -2467,6 +2759,7 @@ std::vector<Decrypted> decryptCallSites(const ApkAnalysis& a, const std::atomic<
                 ++st.failed;
                 ++candFailed;
                 if (st.firstError.empty()) st.firstError = cand.sig + ": " + r.error;
+                ++st.reasons[r.error];
                 if (!worked && candFailed > 6) break;  // this routine is not something the interpreter can run
                 continue;
             }

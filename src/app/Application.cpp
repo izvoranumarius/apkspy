@@ -82,7 +82,7 @@ std::vector<ProjectApk> collectApks(const Workspace& workspace, const Project& p
 
 namespace {
 // Version of the default dock layout (see Settings::kLayoutVersion).
-constexpr int kLayoutVersion = 20;
+constexpr int kLayoutVersion = 22;  // 22: Analysis with the code in the centre and a tools drawer
 }  // namespace
 
 Application::Application()
@@ -269,10 +269,16 @@ void Application::initImGui() {
     ImGui_ImplOpenGL3_Init("#version 130");
 }
 
+namespace {
+// The Settings > Keyboard action that switches to workspace i (0-based, up to 9).
+std::string workspaceAction(int i) { return "workspace-" + std::to_string(i + 1); }
+}  // namespace
+
 void Application::loadSettings() {
     migrateLegacyConfig("apkspy.settings");
     settings_.load(pathutil::configFile("apkspy.settings"));
     shortcuts_.load(settings_);
+    shortcuts::setActive(&shortcuts_);  // the panels read their keys from it
     workspace_.setJadxPath(settings_.getString(Settings::kJadxPath, "jadx"));
     workspace_.setJadxArgs(settings_.getString(Settings::kJadxArgs, ""));
     devices_.setAdbPath(settings_.getString(Settings::kAdbPath, "adb"));
@@ -536,6 +542,7 @@ void Application::frame() {
         if (pressed(shortcuts_.chord("command-palette"))) palette_->open(">");
         if (pressed(shortcuts_.chord("find-in-project")) && showPanel("Search") && searchPanel_) searchPanel_->focusQuery();
         if (pressed(shortcuts_.chord("toggle-terminal"))) toggleTerminal();
+        if (pressed(shortcuts_.chord("toggle-drawer"))) toggleDrawer();
         if (pressed(shortcuts_.chord("new-terminal"))) newTerminal();
         if (pressed(shortcuts_.chord("save-project"))) saveRequested_ = true;
         if (pressed(shortcuts_.chord("settings"))) settingsRequested_ = true;
@@ -545,17 +552,17 @@ void Application::frame() {
     }
     if (ImGui::IsMouseClicked(3)) workspace_.navBack();
     if (ImGui::IsMouseClicked(4)) workspace_.navForward();
-    debuggerPanel_->processShortcuts();  // F7/F8/F9/F12 while a debug session is attached
-    if (io.KeyCtrl && !io.KeyAlt && !io.KeyShift)
-        for (int i = 0; i < static_cast<int>(perspectives_.size()); ++i)
-            if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_1 + i), false)) pendingPerspective_ = i;
-    // Zoom: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 and Ctrl+mouse wheel.
-    if (io.KeyCtrl && !io.KeyAlt) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) setZoom(zoomTarget() + 0.1f);
-        if (ImGui::IsKeyPressed(ImGuiKey_Minus) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) setZoom(zoomTarget() - 0.1f);
-        if (ImGui::IsKeyPressed(ImGuiKey_0, false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0, false)) setZoom(1.f);
-        if (io.MouseWheel != 0.f) setZoom(zoomTarget() + (io.MouseWheel > 0.f ? 0.1f : -0.1f));
+    debuggerPanel_->processShortcuts();  // the debugger keys while a debug session is attached
+    if (!settingsDialog_.capturingShortcut()) {
+        // Workspace switching and zoom (Settings > Keyboard, View). Zoom repeats, and takes Ctrl++ with Shift.
+        for (int i = 0; i < static_cast<int>(perspectives_.size()) && i < 9; ++i)
+            if (shortcuts::pressed(workspaceAction(i).c_str())) pendingPerspective_ = i;
+        if (shortcuts::pressed("zoom-in", true, true)) setZoom(zoomTarget() + 0.1f);
+        if (shortcuts::pressed("zoom-out", true, true)) setZoom(zoomTarget() - 0.1f);
+        if (shortcuts::pressed("zoom-reset", false, true)) setZoom(1.f);
     }
+    // Ctrl+mouse wheel zooms too.
+    if (io.KeyCtrl && !io.KeyAlt && io.MouseWheel != 0.f) setZoom(zoomTarget() + (io.MouseWheel > 0.f ? 0.1f : -0.1f));
 
     updateTitle();
     if (titleBar_) titleBar_->render();
@@ -584,7 +591,8 @@ void Application::frame() {
         for (auto& panel : panels_)
             if (perspective.shows(panel->title())) panel->render(perspective.windowName(panel->title()));
     }
-    if (!pendingTabs_.empty() && --pendingTabsDelay_ <= 0) {
+    // The windows exist only once the workbench shows (not under the welcome page): wait for them.
+    if (!pendingTabs_.empty() && !welcomeOnly_ && --pendingTabsDelay_ <= 0) {
         for (const std::string& name : pendingTabs_)
             if (ImGuiWindow const* window = ImGui::FindWindowByName(name.c_str()))
                 if (window->DockNode && window->DockNode->TabBar) window->DockNode->TabBar->NextSelectedTabId = window->TabId;
@@ -954,7 +962,7 @@ void Application::drawRecentProjects() {
 void Application::drawViewMenu() {
     for (int i = 0; i < static_cast<int>(perspectives_.size()); ++i) {
         const Perspective& p = perspectives_[static_cast<size_t>(i)];
-        const std::string shortcut = "Ctrl+" + std::to_string(i + 1);
+        const std::string shortcut = i < 9 ? shortcuts_.label(workspaceAction(i)) : std::string();
         if (ImGui::MenuItem(p.name.c_str(), shortcut.c_str(), i == activePerspective_)) pendingPerspective_ = i;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", p.description.c_str());
     }
@@ -965,13 +973,17 @@ void Application::drawViewMenu() {
             if (ImGui::MenuItem(panel->title().c_str(), nullptr, &perspective.visible[panel->title()])) workbench_ = true;
         ImGui::EndMenu();
     }
+    {
+        const Perspective& cur = perspectives_[static_cast<size_t>(activePerspective_)];
+        if (!cur.drawer.empty() && ImGui::MenuItem("Tools Drawer", shortcuts_.label("toggle-drawer").c_str(), cur.drawerOpen())) toggleDrawer();
+    }
     if (ImGui::MenuItem("Reset Workspace Layout")) resetLayout_ = true, workbench_ = true;
     ImGui::Separator();
-    if (ImGui::MenuItem("Zoom In", "Ctrl+=")) setZoom(zoomTarget() + 0.1f);
-    if (ImGui::MenuItem("Zoom Out", "Ctrl+-")) setZoom(zoomTarget() - 0.1f);
+    if (ImGui::MenuItem("Zoom In", shortcuts_.label("zoom-in").c_str())) setZoom(zoomTarget() + 0.1f);
+    if (ImGui::MenuItem("Zoom Out", shortcuts_.label("zoom-out").c_str())) setZoom(zoomTarget() - 0.1f);
     char zoomLabel[48];
     std::snprintf(zoomLabel, sizeof zoomLabel, "Reset Zoom (%d%%)", static_cast<int>(std::lround(uiZoom_ * 100.f)));
-    if (ImGui::MenuItem(zoomLabel, "Ctrl+0")) setZoom(1.f);
+    if (ImGui::MenuItem(zoomLabel, shortcuts_.label("zoom-reset").c_str())) setZoom(1.f);
 }
 
 void Application::drawNavigateMenu() {
@@ -980,9 +992,9 @@ void Application::drawNavigateMenu() {
     if (ImGui::MenuItem("Back", shortcuts_.label("nav-back").c_str(), false, workspace_.canNavBack())) workspace_.navBack();
     if (ImGui::MenuItem("Forward", shortcuts_.label("nav-forward").c_str(), false, workspace_.canNavForward())) workspace_.navForward();
     ImGui::Separator();
-    if (ImGui::MenuItem("Find in File...", "Ctrl+F", false, codeActive)) editor_->requestFind();
+    if (ImGui::MenuItem("Find in File...", shortcuts_.label("editor-find").c_str(), false, codeActive)) editor_->requestFind();
     if (ImGui::MenuItem("Find in Project...")) showPanel("Search");
-    if (ImGui::MenuItem("Go to Line...", "Ctrl+G", false, codeActive)) editor_->requestGoToLine();
+    if (ImGui::MenuItem("Go to Line...", shortcuts_.label("editor-goto-line").c_str(), false, codeActive)) editor_->requestGoToLine();
     if (ImGui::MenuItem("Bookmarks")) showPanel("Bookmarks");
 }
 
@@ -1094,7 +1106,9 @@ void Application::drawDockHost() {
 void Application::initPerspectives() {
     perspectives_ = {
         {"Code", "Browse the APK, read and search the sources", "Editor", {"Explorer", "Overview", "Editor", "Search", "Bookmarks", "Edits", "Output", "Terminal", "Decoder"}, {}},
-        {"Analysis", "Classes, native code, graphs, strings and resources", "Analysis", {"Analysis", "Function", "Behavior", "Diff", "Decompiler", "Editor", "References", "Bookmarks", "Edits", "Insights", "Repack", "Decoder"}, {}},
+        {"Analysis", "Classes, native code, graphs, strings and resources", "Analysis",
+         {"Analysis", "Function", "Behavior", "Diff", "Decompiler", "Editor", "References", "Insights", "Bookmarks"}, {},
+         {"Edits", "Repack", "Decoder"}},
         {"Debug", "Attach to a process: threads, stack, locals and logs", "Debugger", {"Devices", "Debugger", "Editor", "Logcat", "Frida", "Terminal"}, {}},
         {"Network", "Capture the app's traffic and map its API", "Traffic", {"Traffic", "Logcat", "Terminal", "Decoder"}, {}},
         {"Scripts", "Automate ApkSpy with Python", "Script", {"Script", "Output", "Terminal"}, {}},
@@ -1120,6 +1134,8 @@ bool Application::showPanel(const std::string& request) {
     if (!known) return false;
     const int current = pendingPerspective_ >= 0 ? pendingPerspective_ : activePerspective_;
     int target = current;
+    if (Perspective& here = perspectives_[static_cast<size_t>(current)]; here.inDrawer(title) && !here.shows(title))
+        here.setDrawer(true);  // a tool of this workspace: open its drawer rather than go to another workspace
     if (!perspectives_[static_cast<size_t>(current)].shows(title)) {
         target = -1;
         for (int i = 0; i < static_cast<int>(perspectives_.size()) && target < 0; ++i)
@@ -1200,7 +1216,7 @@ void Application::drawStatusBar() {
     if (ImGui::BeginPopup("##workspaces")) {
         for (int i = 0; i < static_cast<int>(perspectives_.size()); ++i) {
             const Perspective& p = perspectives_[static_cast<size_t>(i)];
-            const std::string shortcut = "Ctrl+" + std::to_string(i + 1);
+            const std::string shortcut = i < 9 ? shortcuts_.label(workspaceAction(i)) : std::string();
             if (ImGui::MenuItem(ui::icon(Perspective::workspaceIcon(p.name), p.name.c_str()).c_str(), shortcut.c_str(), i == activePerspective_))
                 pendingPerspective_ = i;
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", p.description.c_str());
@@ -1208,9 +1224,29 @@ void Application::drawStatusBar() {
         ImGui::EndPopup();
     }
 
-    const ImVec2 logOrigin(origin.x + switchW, origin.y);
+    // The drawer of this workspace (Analysis: Edits, Repack, Decoder): open or closed from here, or Ctrl+J.
+    float toolsW = 0.f;
+    if (const Perspective& cur = perspectives_[static_cast<size_t>(activePerspective_)]; !cur.drawer.empty()) {
+        const char* label = "Tools";
+        toolsW = ImGui::CalcTextSize(label).x + pad * 2.f;
+        const ImVec2 at(origin.x + switchW, origin.y);
+        ImGui::SetCursorScreenPos(at);
+        const bool toolsClicked = ImGui::InvisibleButton("##drawer", ImVec2(toolsW, height));
+        const bool open = cur.drawerOpen(), hovered = ImGui::IsItemHovered();
+        if (open || hovered)
+            dl->AddRectFilled(at, ImVec2(at.x + toolsW, at.y + height), open ? theme::blend(Col::StatusBar, Col::Accent, 0.45f) : theme::blend(Col::StatusBar, Col::Accent, 0.2f));
+        dl->AddText(ImVec2(at.x + pad, textY), theme::u32(Col::StatusBarText), label);
+        if (hovered) {
+            std::string tip;
+            for (const std::string& t : cur.drawer) tip += (tip.empty() ? "" : ", ") + t;
+            const std::string key = shortcuts_.label("toggle-drawer");
+            ImGui::SetTooltip("%s the tools drawer: %s%s", open ? "Close" : "Open", tip.c_str(), key.empty() ? "" : ("  (" + key + ")").c_str());
+        }
+        if (toolsClicked) toggleDrawer();
+    }
+    const ImVec2 logOrigin(origin.x + switchW + toolsW, origin.y);
     ImGui::SetCursorScreenPos(logOrigin);
-    const float logWidth = std::max(1.f, width - switchW - activityW - pad * 3.f);
+    const float logWidth = std::max(1.f, width - switchW - toolsW - activityW - pad * 3.f);
     const bool clicked = ImGui::InvisibleButton("##status", ImVec2(logWidth, height));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show or hide the log");
     const auto& lines = workspace_.logLines();
@@ -1247,25 +1283,27 @@ void Application::buildLayout(const Perspective& p, unsigned int dockId, ImVec2 
     ImGuiID main = 0, side = 0, bottom = 0, rest = 0;
     // The main tool of each workspace takes the central area.
     if (p.name == "Analysis") {
-        // As in Cutter: navigator | listing / graph over References | Decompiler (Java source as a tab).
-        side = ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Left, 0.22f, nullptr, &rest);
-        // Listing (centre) and Java / decompiled code (right) share the width:
-        // Java sync reads them side by side, so neither should be a sliver.
-        ImGuiID const right = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.5f, nullptr, &rest);
-        bottom = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.30f, nullptr, &main);
+        // Left to right, the way a symbol is read: the browser picks it, the code (decompiled, or the source in the
+        // Editor) takes the centre, and beside it the views of that same symbol (listing / graph / calls, behaviour,
+        // diff) over the context around it (references, insights, bookmarks). The tools (edits, repack, decoder)
+        // sit in a drawer under the code that starts closed and opens with Ctrl+J or the status bar.
+        side = ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Left, 0.20f, nullptr, &rest);
+        bottom = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Down, 0.30f, nullptr, &rest);  // the drawer
+        // The right column holds wide tables too (Insights' findings, the reference lists): not a sliver.
+        ImGuiID const symbol = ImGui::DockBuilderSplitNode(rest, ImGuiDir_Right, 0.42f, nullptr, &main);
+        ImGuiID context = 0;
+        ImGuiID const views = ImGui::DockBuilderSplitNode(symbol, ImGuiDir_Up, 0.52f, nullptr, &context);
         dock("Analysis", side);
-        dock("Function", main);
-        dock("Behavior", main);
-        dock("Diff", main);
-        dock("Decompiler", right);
-        dock("Editor", right);
-        dock("References", bottom);
-        dock("Bookmarks", bottom);
-        dock("Edits", bottom);
-        dock("Insights", bottom);
-        dock("Repack", bottom);
-        dock("Decoder", bottom);
-        select("Function"), select("Decompiler"), select("References");
+        dock("Decompiler", main);
+        dock("Editor", main);
+        dock("Function", views);
+        dock("Behavior", views);
+        dock("Diff", views);
+        dock("References", context);
+        dock("Insights", context);
+        dock("Bookmarks", context);
+        for (const std::string& t : p.drawer) dock(t.c_str(), bottom);
+        select("Function"), select("References"), select("Decompiler");
     } else if (p.name == "Security") {
         // Findings in the centre, the code they point to on the right.
         ImGuiID const right = ImGui::DockBuilderSplitNode(dockId, ImGuiDir_Right, 0.40f, nullptr, &rest);
@@ -1340,6 +1378,21 @@ void Application::toggleTerminal() {
     }
 }
 
+void Application::toggleDrawer() {
+    Perspective& p = perspectives_[static_cast<size_t>(activePerspective_)];
+    if (p.drawer.empty()) return;
+    if (p.drawerOpen()) {
+        for (const std::string& t : p.drawer) {  // the tab on top, to come back to it
+            ImGuiWindow const* w = ImGui::FindWindowByName(p.windowName(t).c_str());
+            if (p.shows(t) && w && w->DockNode && w->DockNode->TabBar && w->DockNode->TabBar->SelectedTabId == w->TabId) drawerLast_ = t;
+        }
+        p.setDrawer(false);
+        return;
+    }
+    p.setDrawer(true);
+    pendingFocusPanel_ = p.inDrawer(drawerLast_) ? drawerLast_ : p.drawer.front();
+}
+
 // Ctrl+Shift+`: another shell, in a new tab of the Terminal panel (as in VS Code).
 void Application::newTerminal() {
     terminal_->newTerminal();
@@ -1353,13 +1406,13 @@ std::vector<CommandPalette::Command> Application::paletteCommands() {
         c.push_back({std::move(name), std::move(keys), icon, std::move(run)});
     };
     for (int i = 0; i < static_cast<int>(perspectives_.size()); ++i)
-        add("Workspace: " + perspectives_[static_cast<size_t>(i)].name, "Ctrl+" + std::to_string(i + 1), Perspective::workspaceIcon(perspectives_[static_cast<size_t>(i)].name),
+        add("Workspace: " + perspectives_[static_cast<size_t>(i)].name, i < 9 ? shortcuts_.label(workspaceAction(i)) : std::string(), Perspective::workspaceIcon(perspectives_[static_cast<size_t>(i)].name),
             [this, i] { pendingPerspective_ = i; });
     add("Go to File...", shortcuts_.label("quick-open"), icons::FILE, [this] { palette_->open(""); });
     add("Go to Class...", "", icons::CODE, [this] { palette_->open("@"); });
-    add("Go to Line...", "Ctrl+G", icons::LIST, [this] { palette_->open(":"); });
+    add("Go to Line...", shortcuts_.label("editor-goto-line"), icons::LIST, [this] { palette_->open(":"); });
     add("Find in Files", "", icons::SEARCH, [this] { showPanel("Search"); });
-    add("Find in File", "Ctrl+F", icons::SEARCH, [this] { editor_->requestFind(); });
+    add("Find in File", shortcuts_.label("editor-find"), icons::SEARCH, [this] { editor_->requestFind(); });
     add("Navigate Back", shortcuts_.label("nav-back"), icons::BACK, [this] { workspace_.navBack(); });
     add("Navigate Forward", shortcuts_.label("nav-forward"), icons::FORWARD, [this] { workspace_.navForward(); });
     add("Terminal: Toggle", "Ctrl+`", icons::TERMINAL, [this] { toggleTerminal(); });
@@ -1373,9 +1426,10 @@ std::vector<CommandPalette::Command> Application::paletteCommands() {
     add("File: Close Project", "", icons::CLOSE, [this] { requestAction(PendingAction::CloseProject); });
     add("Preferences: Settings", shortcuts_.label("settings"), icons::SETTINGS, [this] { settingsRequested_ = true; });
     add("View: Reset Workspace Layout", "", icons::REFRESH, [this] { resetLayout_ = true; });
-    add("View: Zoom In", "Ctrl+=", nullptr, [this] { setZoom(zoomTarget() + 0.1f); });
-    add("View: Zoom Out", "Ctrl+-", nullptr, [this] { setZoom(zoomTarget() - 0.1f); });
-    add("View: Reset Zoom", "Ctrl+0", nullptr, [this] { setZoom(1.f); });
+    add("View: Toggle Tools Drawer (Analysis: Edits, Repack, Decoder)", shortcuts_.label("toggle-drawer"), icons::CONVERT, [this] { toggleDrawer(); });
+    add("View: Zoom In", shortcuts_.label("zoom-in"), nullptr, [this] { setZoom(zoomTarget() + 0.1f); });
+    add("View: Zoom Out", shortcuts_.label("zoom-out"), nullptr, [this] { setZoom(zoomTarget() - 0.1f); });
+    add("View: Reset Zoom", shortcuts_.label("zoom-reset"), nullptr, [this] { setZoom(1.f); });
     for (const auto& panel : panels_) {
         const std::string title = panel->title();
         add("View: Show " + title, "", Perspective::panelIcon(title), [this, title] { showPanel(title); });
@@ -1444,7 +1498,7 @@ void Application::drawWelcome() {
     if (link(icons::SEARCH, "Run a command", shortcuts_.label("command-palette").c_str())) palette_->open(">");
     if (link(icons::SEARCH, "Find in project", shortcuts_.label("find-in-project").c_str()) && showPanel("Search") && searchPanel_) searchPanel_->focusQuery();
     if (link(icons::TERMINAL, "Terminal", "Ctrl+`")) toggleTerminal();
-    if (link(icons::ANALYSIS, "Analyse the code", "Ctrl+2")) pendingPerspective_ = 1;
+    if (link(icons::ANALYSIS, "Analyse the code", shortcuts_.label("workspace-2").c_str())) pendingPerspective_ = 1;
     ImGui::Dummy(ImVec2(0, ui::em(0.6f)));
     ImGui::TextDisabled("Drop APK files anywhere on the window to add them.");
     ImGui::EndGroup();

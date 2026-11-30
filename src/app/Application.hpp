@@ -61,6 +61,8 @@ private:
     std::vector<CommandPalette::Command> paletteCommands();
     std::string projectFolder() const;
     void toggleTerminal();
+    // Opens or closes the active workspace's drawer (Analysis: Edits, Repack, Decoder).
+    void toggleDrawer();
     void drawWelcomeScreen();
     void newTerminal();
     void drawWindowBorder();
@@ -112,6 +114,7 @@ private:
     double zoomRequestedAt_ = 0.0;
     int settleFrames_ = 0;  // frames still to draw after input, see run()
     void rebuildFonts();
+    std::string drawerLast_;  // the drawer tab that was selected when it closed: selected again when it opens
     std::string pendingFocusPanel_;  // MCP show_panel, applied inside the next frame
     // Panels whose dock tab should come to the front without taking keyboard
     // focus ("reveal:<title>" through showPanel), applied inside the next frame.

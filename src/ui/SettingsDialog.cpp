@@ -30,7 +30,7 @@ constexpr PageInfo kPages[] = {
     {Page::Android, icons::PHONE, "Android & Devices", "adb for the Devices, Logcat and Debugger panels."},
     {Page::Network, icons::GLOBE, "Network Capture", "The proxy the Traffic panel routes a device through."},
     {Page::Terminal, icons::TERMINAL, "Terminal & Scripts", "The shell of the Terminal panel and the Python for scripts."},
-    {Page::Keyboard, icons::LIST, "Keyboard", "Global shortcuts."},
+    {Page::Keyboard, icons::LIST, "Keyboard", "Shortcuts: global, editor, decompiler, debugger, zoom and workspaces."},
     {Page::Ai, icons::LINK, "AI (MCP)", "Let AI assistants use the open project."},
 };
 
@@ -587,9 +587,9 @@ void SettingsDialog::drawKeyboardPage() {
         hint("Shortcuts are not available here.");
         return;
     }
-    section("Global shortcuts");
-    hint("Click a shortcut, then press the new keys. Esc cancels, Backspace disables it. Editor keys (find, go to line, "
-         "bookmarks), the debugger F-keys, zoom and workspace switching (Ctrl+1..5) are fixed.");
+    hint("Click a shortcut, then press the new keys. Esc cancels, Backspace disables it. One chord serves one action. "
+         "Editor and decompiler keys work where that view has the focus, the debugger keys while a debug session is "
+         "attached.");
     // Key capture: the pressed chord, or Esc / Backspace.
     if (!capturing_.empty()) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -597,12 +597,12 @@ void SettingsDialog::drawKeyboardPage() {
             shortcutNote_.clear();
         } else if (shortcuts::Chord c; shortcuts::captureChord(c)) {
             const bool bare = !c.ctrl && !c.shift && !c.alt;
-            const bool fkey = c.key.size() >= 2 && c.key[0] == 'F' && std::isdigit(static_cast<unsigned char>(c.key[1]));
+            const shortcuts::Action* action = shortcuts::findAction(capturing_);
             if (bare && c.key == "Backspace") {
                 shortcuts_->disable(capturing_);
                 shortcutNote_ = "Disabled.";
                 capturing_.clear();
-            } else if (bare && !fkey) {
+            } else if (!shortcuts::acceptable(c, action && action->bare)) {
                 shortcutNote_ = "Use Ctrl, Shift or Alt with that key (a bare key would take over typing).";  // keep capturing
             } else {
                 std::string conflict;
@@ -620,33 +620,43 @@ void SettingsDialog::drawKeyboardPage() {
             }
         }
     }
-    if (ImGui::BeginTable("##shortcuts", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 3.f);
-        ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, ui::em(12.f));
-        ImGui::TableSetupColumn("##reset", ImGuiTableColumnFlags_WidthFixed, ui::em(5.f));
-        for (const auto& a : shortcuts::actions()) {
-            ImGui::TableNextRow();
-            ImGui::PushID(a.id);
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(a.label);
-            ImGui::TableNextColumn();
-            const bool capturing = capturing_ == a.id;
-            std::string label = capturing ? std::string("Press keys...") : shortcuts_->label(a.id);
-            if (label.empty()) label = "(none)";
-            if (shortcuts_->isCustom(a.id) && !capturing) label += "  *";
-            if (ImGui::Button(label.c_str(), ImVec2(ui::em(11.f), 0))) {
-                capturing_ = capturing ? std::string() : std::string(a.id);
-                shortcutNote_.clear();
+    // One table per group, in the order the groups first appear.
+    std::vector<std::string> groups;
+    for (const auto& a : shortcuts::actions())
+        if (std::find(groups.begin(), groups.end(), a.group) == groups.end()) groups.emplace_back(a.group);
+    for (const std::string& group : groups) {
+        section(group == "Global" ? "Global shortcuts" : group.c_str());
+        if (ImGui::BeginTable(("##shortcuts" + group).c_str(), 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 3.f);
+            ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, ui::em(12.f));
+            ImGui::TableSetupColumn("##reset", ImGuiTableColumnFlags_WidthFixed, ui::em(5.f));
+            for (const auto& a : shortcuts::actions()) {
+                if (group != a.group) continue;
+                ImGui::TableNextRow();
+                ImGui::PushID(a.id);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(a.label);
+                ImGui::TableNextColumn();
+                const bool capturing = capturing_ == a.id;
+                std::string label = capturing ? std::string("Press keys...") : shortcuts_->label(a.id);
+                if (label.empty()) label = "(none)";
+                if (shortcuts_->isCustom(a.id) && !capturing) label += "  *";
+                if (ImGui::Button(label.c_str(), ImVec2(ui::em(11.f), 0))) {
+                    capturing_ = capturing ? std::string() : std::string(a.id);
+                    shortcutNote_.clear();
+                }
+                ImGui::TableNextColumn();
+                ImGui::BeginDisabled(!shortcuts_->isCustom(a.id));
+                if (ImGui::Button("Reset")) shortcuts_->reset(a.id);
+                ImGui::EndDisabled();
+                ImGui::PopID();
             }
-            ImGui::TableNextColumn();
-            ImGui::BeginDisabled(!shortcuts_->isCustom(a.id));
-            if (ImGui::Button("Reset")) shortcuts_->reset(a.id);
-            ImGui::EndDisabled();
-            ImGui::PopID();
+            ImGui::EndTable();
         }
-        ImGui::EndTable();
+        if (!shortcutNote_.empty() && shortcuts::findAction(capturing_) && group == shortcuts::findAction(capturing_)->group)
+            hint(shortcutNote_.c_str());  // under the table being edited
     }
-    if (!shortcutNote_.empty()) hint(shortcutNote_.c_str());
+    if (!shortcutNote_.empty() && !shortcuts::findAction(capturing_)) hint(shortcutNote_.c_str());
     if (ImGui::Button("Reset all shortcuts")) {
         shortcuts_->resetAll();
         capturing_.clear();
