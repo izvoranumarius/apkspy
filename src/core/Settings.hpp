@@ -64,6 +64,8 @@ public:
     static constexpr const char* kMcpToken = "mcp.token";
     static constexpr const char* kMcpRequireToken = "mcp.requireToken";
     static constexpr const char* kMcpAutoStart = "mcp.autoStart";
+    static constexpr const char* kMcpCodeMode = "mcp.codeMode";    // list only api_search / run_python to clients
+    static constexpr const char* kAgentAttach = "agent.attach";    // `ApkSpy --exec` may run scripts against this window
     // Bumped when new panels join the default dock layout: an older saved
     // layout is reset once so they appear docked instead of floating.
     static constexpr const char* kLayoutVersion = "layout.version";

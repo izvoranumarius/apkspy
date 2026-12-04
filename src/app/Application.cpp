@@ -22,6 +22,7 @@
 #include "ui/ExplorerPanel.hpp"
 #include "ui/McpSettings.hpp"
 #include "app/ShortcutKeys.hpp"
+#include "mcp/AgentApi.hpp"
 #include "app/SystemTheme.hpp"
 #include "core/Bundle.hpp"
 #include "ui/BookmarksPanel.hpp"
@@ -89,8 +90,8 @@ Application::Application()
     : settingsDialog_(workspace_, settings_, devices_) {
     initWindow();
     initImGui();
-    mcp_ = std::make_unique<McpHost>(workspace_, &devices_, true,
-                                     [this](const std::string& title) { return showPanel(title); });
+    mcp_ = std::make_unique<McpHost>(workspace_, &devices_, true, [this](const std::string& title) { return showPanel(title); },
+                                     [this] { return settings_.getString(Settings::kPythonPath, "python"); });
     // A queued MCP call wakes the event loop instead of waiting for input.
     mcp_->dispatcher().setWake([] { glfwPostEmptyEvent(); });
     panels_.push_back(std::make_unique<ExplorerPanel>(workspace_));
@@ -160,6 +161,7 @@ Application::Application()
     loadSettings();
     initTitleBar();
     mcpSettings_->autoStart();
+    mcpSettings_->publishAgentSession();
 }
 
 Application::~Application() { shutdown(); }
@@ -355,6 +357,7 @@ void Application::shutdown() {
     if (!window_) return;
     saveSettings();
     // MCP first: no tool call may run against a workspace being torn down.
+    agentapi::removeSession();
     if (mcp_) mcp_->shutdown();
     // A device routed through the sniffer must get its proxy setting back.
     devices_.stopTraffic();
@@ -867,11 +870,20 @@ bool Application::openProject(const std::string& path) {
     // Missing files are reported and their entries stay in the project.
     for (const ProjectApk& apk : project_.apks()) {
         std::error_code ec;
-        if (!fs::exists(pathutil::fromUtf8(apk.path), ec)) {
-            workspace_.log("Missing APK file: " + apk.path);
+        std::string apkPath = apk.path;
+        if (!fs::exists(pathutil::fromUtf8(apkPath), ec) && !apk.bundle.empty() && fs::exists(pathutil::fromUtf8(apk.bundle), ec)) {
+            // Made from a bundle, and gone from the cache: make it again (the same file name comes back).
+            const bundle::Result r = bundle::extract(apk.bundle, Workspace::jadxCacheRoot() + "/bundles");
+            const std::string name = pathutil::toUtf8(fs::path(pathutil::fromUtf8(apkPath)).filename());
+            for (const auto& e : r.apks)
+                if (pathutil::toUtf8(fs::path(pathutil::fromUtf8(e.path)).filename()) == name) apkPath = e.path;
+            if (r.ok()) workspace_.log("Rebuilt " + name + " from " + apk.bundle);
+        }
+        if (!fs::exists(pathutil::fromUtf8(apkPath), ec)) {
+            workspace_.log("Missing APK file: " + apk.path + (apk.bundle.empty() ? std::string() : " (bundle " + apk.bundle + ")"));
             continue;
         }
-        workspace_.addApk(apk.path, apk.group);
+        workspace_.addApk(apkPath, apk.group);
     }
     addRecent(path);
     saveSettings();
@@ -880,12 +892,12 @@ bool Application::openProject(const std::string& path) {
 
 void Application::addApkPaths(const std::vector<std::string>& requested) {
     if (!project_.isOpen()) project_.reset();
-    // Bundles (.xapk / .apks / .apkm) are unpacked: their base APK and the splits that carry code or
-    // native libraries are added like ordinary APKs.
-    std::vector<std::string> paths;
+    // Bundles are turned into APKs (bundle::extract): an .xapk / .apks / .apkm into one APK, its base with every
+    // split merged in; an .aab into one APK per module. The project remembers the bundle the APK came from.
+    std::vector<std::pair<std::string, std::string>> paths;  // APK, the bundle it came from ("" if none)
     for (const std::string& path : requested) {
         if (!bundle::isBundle(path)) {
-            paths.push_back(path);
+            paths.emplace_back(path, std::string());
             continue;
         }
         const bundle::Result r = bundle::extract(path, Workspace::jadxCacheRoot() + "/bundles");
@@ -893,15 +905,19 @@ void Application::addApkPaths(const std::vector<std::string>& requested) {
             workspace_.log("Cannot open bundle " + path + ": " + r.error);
             continue;
         }
-        for (const auto& e : r.apks) paths.push_back(e.path);
-        workspace_.log("Opened bundle " + path + ": " + std::to_string(r.apks.size()) + " APK(s), " +
-                       std::to_string(r.skipped) + " resource-only split(s) skipped");
+        for (const auto& e : r.apks) paths.emplace_back(e.path, pathutil::normalize(path));
+        std::string what = r.merged ? std::to_string(r.merged) + " split(s) merged into the base APK"
+                                    : std::to_string(r.apks.size()) + " APK(s)";
+        if (r.skipped) what += ", " + std::to_string(r.skipped) + " module(s) without code skipped";
+        workspace_.log("Opened bundle " + path + ": " + what);
+        if (!r.summary.empty()) workspace_.log("  " + r.summary);
+        for (const std::string& note : r.notes) workspace_.log("  " + note);
     }
-    for (const std::string& path : paths) {
+    for (const auto& [path, source] : paths) {
         std::string const group = project_.uniqueGroupName(
             pathutil::toUtf8(fs::path(pathutil::fromUtf8(path)).stem()));
         if (!workspace_.addApk(path, group)) continue;
-        project_.addApk(pathutil::normalize(path), group);
+        project_.addApk(pathutil::normalize(path), group, source);
     }
 }
 

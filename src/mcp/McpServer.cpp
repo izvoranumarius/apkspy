@@ -1,4 +1,5 @@
 #include "mcp/McpServer.hpp"
+#include <algorithm>
 #include <chrono>
 #include <exception>
 
@@ -236,9 +237,15 @@ Json McpServer::resultResponse(const Json& id, Json result) {
     return Json::obj({{"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}});
 }
 
-Json McpServer::listTools() const {
+Json McpServer::listTools(bool all) const {
+    std::vector<std::string> shown;
+    if (!all) {
+        std::lock_guard<std::mutex> lock(advertisedMutex_);
+        shown = advertised_;
+    }
     Json list = Json::array();
     for (const McpTool& t : tools_) {
+        if (!shown.empty() && std::find(shown.begin(), shown.end(), t.name) == shown.end()) continue;
         Json annotations = Json::obj({{"readOnlyHint", t.readOnly},
                                       {"destructiveHint", false},
                                       {"idempotentHint", t.readOnly},
@@ -347,7 +354,7 @@ Json McpServer::handleOne(const Json& msg, const std::string& sessionKey, const 
         return resultResponse(id, std::move(result));
     }
     if (method == "ping") return resultResponse(id, Json::object());
-    if (method == "tools/list") return resultResponse(id, listTools());
+    if (method == "tools/list") return resultResponse(id, listTools(params.get("all").asBool(false)));
     if (method == "tools/call") return callTool(id, params, sessionKey, notify);
     if (method == "resources/list") return resultResponse(id, Json::obj({{"resources", Json::array()}}));
     if (method == "resources/templates/list") return resultResponse(id, Json::obj({{"resourceTemplates", Json::array()}}));

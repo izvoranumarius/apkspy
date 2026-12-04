@@ -10,8 +10,9 @@
 // pump() must be called regularly from the thread that owns the Workspace.
 class McpHost {
 public:
+    // `python`: the interpreter run_python uses (the Scripts setting); "python" when not given.
     McpHost(Workspace& workspace, DeviceService* devices, bool gui,
-            std::function<bool(const std::string&)> showPanel = {});
+            std::function<bool(const std::string&)> showPanel = {}, std::function<std::string()> python = {});
     ~McpHost();
 
     McpDispatcher& dispatcher() { return dispatcher_; }

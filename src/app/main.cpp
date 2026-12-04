@@ -71,8 +71,7 @@ int main(int argc, char** argv) {
 #endif
     // Headless MCP server mode: no window, protocol on stdin/stdout.
     const std::vector<std::string> args = commandLineArgs(argc, argv);
-    for (const std::string& a : args)
-        if (a == "--mcp") return runHeadlessMcp(args);
+    if (isHeadlessCommand(args)) return runHeadlessMcp(args);  // --mcp, --exec, --serve, --api, --install-skill
     try {
         Application app;
         return app.run();

@@ -1,4 +1,5 @@
 #include "ui/McpSettings.hpp"
+#include "mcp/AgentApi.hpp"
 #include <algorithm>
 #include <cstdio>
 #include "app/Theme.hpp"
@@ -14,6 +15,9 @@ void McpSettings::loadSettings() {
     port_ = std::clamp(settings_.getInt(Settings::kMcpPort, 8765), 0, 65535);
     requireToken_ = settings_.getBool(Settings::kMcpRequireToken, true);
     autoStart_ = settings_.getBool(Settings::kMcpAutoStart, false);
+    codeMode_ = settings_.getBool(Settings::kMcpCodeMode, false);
+    agentAttach_ = settings_.getBool(Settings::kAgentAttach, true);
+    host_.server().setAdvertised(codeMode_ ? agentapi::codeModeTools() : std::vector<std::string>{});
     token_ = settings_.getString(Settings::kMcpToken, "");
     if (token_.size() < 16) token_ = McpHttpServer::randomToken();
     loaded_ = true;
@@ -28,7 +32,19 @@ void McpSettings::storeSettings() {
     settings_.set(Settings::kMcpPort, port_);
     settings_.set(Settings::kMcpRequireToken, requireToken_);
     settings_.set(Settings::kMcpAutoStart, autoStart_);
+    settings_.set(Settings::kMcpCodeMode, codeMode_);
+    settings_.set(Settings::kAgentAttach, agentAttach_);
     settings_.set(Settings::kMcpToken, token_);
+}
+
+void McpSettings::publishAgentSession() {
+    if (!agentAttach_) {
+        agentapi::removeSession();
+        return;
+    }
+    std::string url, token, error;
+    if (!host_.scriptEndpoint(url, token, error) || !agentapi::writeSession(url, token, "ApkSpy window", error))
+        workspace_.log("Agent access: " + error, "mcp");
 }
 
 bool McpSettings::start() {
@@ -91,6 +107,15 @@ void McpSettings::draw() {
 
     ImGui::Separator();
     ImGui::Checkbox("Start with ApkSpy", &autoStart_);
+    if (ImGui::Checkbox("Code mode", &codeMode_))
+        host_.server().setAdvertised(codeMode_ ? agentapi::codeModeTools() : std::vector<std::string>{});
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Clients see only api_search and run_python: they write Python against the apkspy API\n"
+                          "instead of loading every tool's schema. Every tool stays available from Python.");
+    if (ImGui::Checkbox("Let ApkSpy --exec use this window", &agentAttach_)) publishAgentSession();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("A shell agent (Claude Code, Codex...) runs Python against the project open here with\n"
+                          "ApkSpy --exec script.py, through a private endpoint whose token only your user can read.");
     ImGui::BeginDisabled(running);
     ImGui::SetNextItemWidth(ui::em(5.f));
     ImGui::InputInt("Port", &port_, 0, 0);

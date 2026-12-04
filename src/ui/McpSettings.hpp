@@ -19,6 +19,8 @@ public:
     // Starts the endpoint when "Start with ApkSpy" is set. Called once the
     // application is fully initialised.
     void autoStart();
+    // Publishes (or withdraws) the session file `ApkSpy --exec` attaches through, as the setting says.
+    void publishAgentSession();
     // Persists the current choices into Settings (caller saves the file).
     void storeSettings();
     void draw();
@@ -31,6 +33,8 @@ private:
     int port_ = 8765;
     bool requireToken_ = true;
     bool autoStart_ = false;
+    bool codeMode_ = false;     // the MCP server lists only api_search / run_python
+    bool agentAttach_ = true;   // `ApkSpy --exec` may attach to this window
     bool loaded_ = false;  // storeSettings() is a no-op before loadSettings()
     std::string token_;
     std::string error_;

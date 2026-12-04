@@ -19,6 +19,8 @@ struct ProjectApk {
     std::string path;   // absolute path of the APK on disk
     std::string group;  // unique display name, shared by the Files and
                         // Decompiled groups of this APK
+    std::string bundle; // the .xapk / .apks / .apkm / .aab the APK was made from (it lives in the cache: when it is
+                        // gone, the project makes it again from the bundle); "" for a plain APK
 };
 
 // An ApkSpy project: a named, saveable collection of APKs plus the session
@@ -46,7 +48,7 @@ public:
     const std::vector<ProjectApk>& apks() const { return apks_; }
     ProjectApk* findApkByPath(const std::string& path);
     ProjectApk* findApkByGroup(const std::string& group);
-    void addApk(std::string path, std::string group);
+    void addApk(std::string path, std::string group, std::string bundle = {});
     void removeApk(const std::string& group);
     // Replaces the whole APK list (used when saving, to sync the project
     // model with the workspace).

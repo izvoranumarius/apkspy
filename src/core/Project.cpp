@@ -50,8 +50,8 @@ ProjectApk* Project::findApkByGroup(const std::string& group) {
     return nullptr;
 }
 
-void Project::addApk(std::string path, std::string group) {
-    apks_.push_back({std::move(path), std::move(group)});
+void Project::addApk(std::string path, std::string group, std::string bundle) {
+    apks_.push_back({std::move(path), std::move(group), std::move(bundle)});
     ++epoch_;
 }
 
@@ -86,6 +86,7 @@ bool Project::save(const std::string& path) {
         const std::string idx = std::to_string(i);
         out.set("apk." + idx + ".path", apks_[i].path);
         out.set("apk." + idx + ".group", apks_[i].group);
+        if (!apks_[i].bundle.empty()) out.set("apk." + idx + ".bundle", apks_[i].bundle);
     }
     out.set("tab.count", static_cast<int>(tabs_.size()));
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -144,6 +145,7 @@ bool Project::load(const std::string& path) {
         ProjectApk apk;
         apk.path = in.getString("apk." + idx + ".path");
         apk.group = in.getString("apk." + idx + ".group");
+        apk.bundle = in.getString("apk." + idx + ".bundle");
         if (!apk.path.empty()) apks.push_back(std::move(apk));
     }
 

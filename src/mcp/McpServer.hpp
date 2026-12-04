@@ -120,6 +120,16 @@ public:
 
     void addTool(McpTool tool);
     const std::vector<McpTool>& tools() const { return tools_; }
+    // Code mode: tools/list shows only these (every tool stays callable, and tools/list with {"all": true} lists
+    // them all, which the Python module does). Empty: every tool is listed.
+    void setAdvertised(std::vector<std::string> names) {
+        std::lock_guard<std::mutex> lock(advertisedMutex_);
+        advertised_ = std::move(names);
+    }
+    bool codeMode() const {
+        std::lock_guard<std::mutex> lock(advertisedMutex_);
+        return !advertised_.empty();
+    }
 
     // Outgoing notifications for a session (progress). Stdio writes them to
     // stdout; HTTP without a stream drops them.
@@ -149,7 +159,7 @@ public:
 private:
     Json handleOne(const Json& msg, const std::string& sessionKey, const Notifier& notify, bool& isNotification);
     Json callTool(const Json& id, const Json& params, const std::string& sessionKey, const Notifier& notify);
-    Json listTools() const;
+    Json listTools(bool all = true) const;
     static Json errorResponse(const Json& id, int code, const std::string& message);
     static Json resultResponse(const Json& id, Json result);
     static Json renderResult(const McpToolResult& r);
@@ -157,6 +167,8 @@ private:
     McpDispatcher& dispatcher_;
     Info info_;
     std::vector<McpTool> tools_;
+    mutable std::mutex advertisedMutex_;
+    std::vector<std::string> advertised_;
     int ownerTimeoutMs_ = 30000;
     std::atomic<uint64_t> requests_{0};
 
