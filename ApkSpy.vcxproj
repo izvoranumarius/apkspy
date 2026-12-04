@@ -130,6 +130,7 @@
     <ClInclude Include="src\ui\DevicePanels.hpp" />
     <ClInclude Include="src\ui\AnalysisPanel.hpp" />
     <ClInclude Include="src\mcp\McpHost.hpp" />
+    <ClInclude Include="src\mcp\AgentApi.hpp" />
     <ClInclude Include="src\app\HeadlessMcp.hpp" />
     <ClInclude Include="src\mcp\McpTransports.hpp" />
     <ClInclude Include="src\mcp\McpTools.hpp" />
@@ -230,10 +231,12 @@
     <ClInclude Include="src\debug\FridaBridge.hpp" />
     <ClCompile Include="src\core\ApkRepack.cpp" />
     <ClCompile Include="src\core\Bundle.cpp" />
+    <ClCompile Include="src\core\ArscMerge.cpp" />
     <ClCompile Include="src\core\ProtoXml.cpp" />
     <ClInclude Include="src\core\ProtoXml.hpp" />
     <ClInclude Include="src\core\ApkRepack.hpp" />
     <ClInclude Include="src\core\Bundle.hpp" />
+    <ClInclude Include="src\core\ArscMerge.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\debug\CaStore.cpp" />
@@ -375,6 +378,7 @@
     <ClCompile Include="src\ui\DevicePanels.cpp" />
     <ClCompile Include="src\ui\AnalysisPanel.cpp" />
     <ClCompile Include="src\mcp\McpHost.cpp" />
+    <ClCompile Include="src\mcp\AgentApi.cpp" />
     <ClCompile Include="src\app\HeadlessMcp.cpp" />
     <ClCompile Include="src\mcp\McpTransports.cpp" />
     <ClCompile Include="src\mcp\McpTools.cpp" />

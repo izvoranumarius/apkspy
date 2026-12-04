@@ -94,7 +94,7 @@ import json
 import os
 import urllib.request
 
-__all__ = ["call", "tools", "ApkSpyError"]
+__all__ = ["call", "tools", "help", "shape", "ApkSpyError"]
 
 _ids = itertools.count(1)
 _session = None
@@ -137,7 +137,39 @@ def call(tool, **arguments):
 
 def tools():
     """Every tool name with its description."""
-    return {t["name"]: t.get("description", "") for t in _rpc("tools/list", {})["tools"]}
+    return {t["name"]: t.get("description", "") for t in _rpc("tools/list", {"all": True})["tools"]}
+
+
+def help(query=""):
+    """Prints the typed signatures of the functions whose name or description contain every word of `query`."""
+    print(call("api_search", query=query, limit=200)["signatures"])
+
+
+def _kind(v):
+    if isinstance(v, dict):
+        return "dict, %d keys" % len(v)
+    if isinstance(v, list):
+        return "list of %d" % len(v)
+    if isinstance(v, str):
+        return "str %r" % (v if len(v) <= 48 else v[:45] + "...")
+    return "%s %r" % (type(v).__name__, v)
+
+
+def shape(value, depth=3):
+    """The layout of a result (keys, types, list lengths, the first item of each list) without its bulk:
+    print(apkspy.shape(r)) before deciding what to print from it."""
+    lines = []
+
+    def walk(v, d, indent):
+        items = v.items() if isinstance(v, dict) else ([("[0]", v[0])] if isinstance(v, list) and v else [])
+        for k, x in items:
+            lines.append("%s%s: %s" % (indent, k, _kind(x)))
+            if d > 1 and isinstance(x, (dict, list)):
+                walk(x, d - 1, indent + "  ")
+
+    lines.append(_kind(value))
+    walk(value, depth, "  ")
+    return "\n".join(lines)
 
 
 def __getattr__(name):
@@ -155,6 +187,13 @@ const char* const kRunner = R"PY(import os
 import runpy
 import sys
 
+# ApkSpy reads the output as UTF-8; a pipe would otherwise get the ANSI code page and fail on the first
+# non-ASCII character an app's strings contain.
+for stream in (sys.stdout, sys.stderr):
+    try:
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 script = sys.argv[1]
 sys.argv = sys.argv[1:]

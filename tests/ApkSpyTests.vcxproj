@@ -217,6 +217,7 @@
     <ClCompile Include="..\src\analysis\Decompiler.cpp" />
     <ClCompile Include="..\src\mcp\Json.cpp" />
     <ClCompile Include="..\src\mcp\McpHost.cpp" />
+    <ClCompile Include="..\src\mcp\AgentApi.cpp" />
     <ClCompile Include="..\src\mcp\McpServer.cpp" />
     <ClCompile Include="..\src\mcp\McpTools.cpp" />
     <ClCompile Include="..\src\mcp\McpTransports.cpp" />
@@ -361,6 +362,7 @@
     <ClCompile Include="..\src\debug\FridaBridge.cpp" />
     <ClCompile Include="..\src\core\ApkRepack.cpp" />
     <ClCompile Include="..\src\core\Bundle.cpp" />
+    <ClCompile Include="..\src\core\ArscMerge.cpp" />
     <ClCompile Include="..\src\core\ProtoXml.cpp" />
     <ClCompile Include="..\src\app\Shortcuts.cpp" />
     <ClCompile Include="..\src\app\SystemTheme.cpp" />

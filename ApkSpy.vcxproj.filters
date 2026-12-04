@@ -660,6 +660,12 @@
     <ClInclude Include="src\mcp\Json.hpp">
       <Filter>Header Files\mcp</Filter>
     </ClInclude>
+    <ClInclude Include="src\mcp\AgentApi.hpp">
+      <Filter>Header Files\mcp</Filter>
+    </ClInclude>
+    <ClInclude Include="src\core\ArscMerge.hpp">
+      <Filter>Header Files\core</Filter>
+    </ClInclude>
     <ClInclude Include="src\core\Bundle.hpp">
       <Filter>Header Files\core</Filter>
     </ClInclude>
@@ -1050,6 +1056,12 @@
       <Filter>Source Files\mcp</Filter>
     </ClCompile>
     <ClCompile Include="src\core\Bundle.cpp">
+      <Filter>Source Files\core</Filter>
+    </ClCompile>
+    <ClCompile Include="src\mcp\AgentApi.cpp">
+      <Filter>Source Files\mcp</Filter>
+    </ClCompile>
+    <ClCompile Include="src\core\ArscMerge.cpp">
       <Filter>Source Files\core</Filter>
     </ClCompile>
     <ClCompile Include="src\core\Process.cpp">

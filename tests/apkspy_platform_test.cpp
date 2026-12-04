@@ -53,6 +53,7 @@
 #include "core/ApkRepack.hpp"
 #include "core/ApkArchive.hpp"
 #include "core/Bundle.hpp"
+#include "core/ArscMerge.hpp"
 #include "app/Shortcuts.hpp"
 #include "app/SystemTheme.hpp"
 #include "core/Process.hpp"
@@ -70,6 +71,8 @@
 #include "image/ImageDecoder.hpp"
 #include "image/Texture.hpp"
 #include "mcp/Json.hpp"
+#include "mcp/AgentApi.hpp"
+#include "mcp/McpHost.hpp"
 #include "mcp/McpServer.hpp"
 #include "mcp/McpTools.hpp"
 #include "mcp/McpTransports.hpp"
@@ -1816,6 +1819,75 @@ static void testJdwp() {
 }
 
 // End to end: a real Workspace with a synthetic APK, driven through MCP.
+static void testAgentApi() {
+    std::printf("== agent api (code mode) ==\n");
+    // Signatures from schemas: required first, the optional ones keyword-only, enums as Literal, keywords renamed.
+    McpTool t;
+    t.name = "find_things";
+    t.description = "Finds things in the project. Second sentence is not in the summary.";
+    t.inputSchema = Json::obj(
+        {{"type", "object"},
+         {"properties", Json::obj({{"limit", Json::obj({{"type", "integer"}, {"default", 50}, {"description", "Most results"}})},
+                                   {"class", Json::obj({{"type", "string"}})},
+                                   {"mode", Json::obj({{"type", "string"}, {"enum", Json(Json::Array{Json("a"), Json("b")})}})},
+                                   {"tags", Json::obj({{"type", "array"}, {"items", Json::obj({{"type", "string"}})}})}})},
+         {"required", Json(Json::Array{Json("class")})}});
+    CHECK(agentapi::signature(t) == "def find_things(class_: str, *, limit: int = 50, mode: Literal[\"a\", \"b\"] = None, tags: list[str] = None) -> dict",
+          ("signature: " + agentapi::signature(t)).c_str());
+    CHECK(agentapi::summary(t) == "Finds things in the project.", "summary is the first sentence");
+    McpTool other = t;
+    other.name = "list_items";
+    other.description = "Lists items; things are mentioned here.";
+    McpTool self = t;
+    self.name = "run_python";
+    size_t total = 0;
+    const std::string ref = agentapi::reference({other, t, self}, "things", 10, true, &total);
+    CHECK(total == 2 && ref.find("def find_things") < ref.find("def list_items"), "a name match ranks first; run_python is not part of the API");
+    CHECK(ref.find("limit: Most results") != std::string::npos, "detailed: parameter descriptions");
+    CHECK(agentapi::reference({t}, "things nothing", 10, false, &total).empty() && total == 0, "every word must match");
+    const std::string stub = agentapi::moduleStub({t, other, self});
+    CHECK(stub.find("from typing import Any, Literal") != std::string::npos && stub.find("def shape(") != std::string::npos &&
+              stub.find("def run_python") == std::string::npos,
+          "the module stub");
+
+    // Code mode: tools/list shows the advertised tools; {"all": true} and calls reach every tool.
+    const fs::path dir = fs::temp_directory_path() / "apkspy_agent_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    CHECK(writeApk(dir / "sample.apk", {{"classes.dex", buildDex()}}), "write synthetic apk");
+    Workspace ws;
+    ws.setJadxPath("");
+    CHECK(ws.addApk((dir / "sample.apk").string(), "sample"), "add apk");
+    McpHost host(ws, nullptr, false, {}, [] { return std::string("python"); });
+    McpServer& server = host.server();
+    server.setAdvertised(agentapi::codeModeTools());
+    const Json listed = rpc(server, host.dispatcher(), R"({"jsonrpc":"2.0","id":1,"method":"tools/list"})", &ws);
+    const Json all = rpc(server, host.dispatcher(), R"({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"all":true}})", &ws);
+    CHECK(listed.get("result").get("tools").size() == 3 && all.get("result").get("tools").size() == server.tools().size(),
+          "code mode lists three tools; all:true lists every one");
+    const Json search = callTool(server, host.dispatcher(), &ws, "api_search", Json::obj({{"query", "classes"}, {"detailed", false}}));
+    CHECK(!isError(search) && text(search).find("def list_classes(") != std::string::npos, "api_search returns signatures");
+
+    // run_python: the script calls back into the server while the owner thread keeps pumping.
+    const Json run = callTool(server, host.dispatcher(), &ws, "run_python",
+                              Json::obj({{"code", "a = apkspy.list_apks()\nprint(a['apks'][0]['apk'])\nprint(apkspy.shape(a, 2))"}}));
+    if (text(run).find("could not start Python") != std::string::npos) {
+        std::printf("  (python is not on PATH: run_python not exercised)\n");
+    } else {
+        CHECK(!isError(run) && text(run).find("sample") == 0 && text(run).find("apks: list of 1") != std::string::npos,
+              ("run_python runs code against the project: " + text(run)).c_str());
+        const Json failing = callTool(server, host.dispatcher(), &ws, "run_python", Json::obj({{"code", "apkspy.get_class(class_='Nope')"}}));
+        CHECK(isError(failing) && text(failing).find("ApkSpyError") != std::string::npos, "a failing call raises ApkSpyError; the run reports an error");
+        const Json slow = callTool(server, host.dispatcher(), &ws, "run_python",
+                                   Json::obj({{"code", "import time\nprint('started', flush=True)\ntime.sleep(30)"}, {"timeout_seconds", 2}}));
+        CHECK(isError(slow) && structured(slow).get("timed_out").asBool() && text(slow).find("killed after 2 s") != std::string::npos,
+              "a script that runs too long is killed");
+    }
+    host.shutdown();
+    ws.closeAll();
+    fs::remove_all(dir);
+}
+
 static void testMcpToolsEndToEnd() {
     std::printf("== mcp tools end to end ==\n");
     const fs::path dir = fs::temp_directory_path() / "apkspy_platform_test";
@@ -6305,6 +6377,77 @@ static void testJniRegistrations() {
     CHECK(elf && elf->jniRegistrations().size() == 2, "RELA is what resolves the zeroed words");
 }
 
+// Resource tables for the merge tests, through the aapt2 protobuf -> resources.arsc converter.
+//   base:  string/app_name = "My App" (default), string/other = "x" (index 2: index 1 has no value in the base, as
+//          in a real split build), drawable/icon in mdpi.
+//   split: string/tagline (index 1) = "Slogan" in fr, drawable/icon in xxhdpi; a language + density split in one.
+static std::vector<uint8_t> mergeTestTable(bool split) {
+    const auto text = [](const std::string& t) { return pb::field(2, pb::field(1, t)); };
+    const auto value = [&](const std::string& config, const std::string& v) { return pb::field(6, pb::field(1, config) + pb::field(2, pb::field(4, v))); };
+    const auto entry = [&](uint32_t id, const std::string& name, const std::string& values) {
+        return pb::field(3, pb::field(1, pb::num(1, id)) + pb::field(2, name) + values);
+    };
+    const auto type = [&](uint32_t id, const std::string& name, const std::string& entries) {
+        return pb::field(3, pb::field(1, pb::num(1, id)) + pb::field(2, name) + entries);
+    };
+    const auto file = [&](const std::string& path) { return pb::field(5, pb::field(1, path)); };
+    std::string types;
+    if (!split) {
+        types = type(1, "string", entry(0, "app_name", value("", text("My App"))) + entry(2, "other", value("", text("x")))) +
+                type(2, "drawable", entry(0, "icon", value(pb::num(18, 160), file("res/drawable-mdpi-v4/icon.png"))));
+    } else {
+        types = type(1, "string", entry(1, "tagline", value(pb::field(3, "fr"), text("Slogan")))) +
+                type(2, "drawable", entry(0, "icon", value(pb::num(18, 480), file("res/drawable-xxhdpi-v4/icon.png"))));
+    }
+    const std::string pkg = pb::field(2, pb::field(1, pb::num(1, 0x7f)) + pb::field(2, "com.example.app") + types);
+    std::vector<uint8_t> arsc;
+    std::string err;
+    protoxml::toArsc(std::vector<uint8_t>(pkg.begin(), pkg.end()), arsc, err);
+    return arsc;
+}
+
+// `apk` with a (fake) APK Signing Block put in front of its central directory, as apksigner leaves it.
+static std::vector<uint8_t> withSigningBlock(std::vector<uint8_t> apk) {
+    size_t e = apk.size() - 22;
+    while (e > 0 && !(apk[e] == 0x50 && apk[e + 1] == 0x4b && apk[e + 2] == 0x05 && apk[e + 3] == 0x06)) --e;
+    const uint32_t cd = static_cast<uint32_t>(apk[e + 16] | apk[e + 17] << 8 | apk[e + 18] << 16 | apk[e + 19] << 24);
+    std::vector<uint8_t> block;
+    const auto u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) block.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    const uint64_t size = 16 + 8 + 16;  // after this field: one pair (8-byte length, id, 4-byte value), the size again, the magic
+    u64(size);
+    u64(8), block.insert(block.end(), {0x1a, 0x87, 0x09, 0x71}), block.insert(block.end(), {1, 2, 3, 4});  // id 0x7109871a (v2)
+    u64(size);
+    for (char c : std::string("APK Sig Block 42")) block.push_back(static_cast<uint8_t>(c));
+    apk.insert(apk.begin() + cd, block.begin(), block.end());
+    const uint32_t moved = cd + static_cast<uint32_t>(block.size());
+    e += block.size();
+    for (int i = 0; i < 4; ++i) apk[e + 16 + static_cast<size_t>(i)] = static_cast<uint8_t>(moved >> (8 * i));
+    return apk;
+}
+
+static void testArscMerge() {
+    std::printf("== resource table merge ==\n");
+    const std::vector<uint8_t> base = mergeTestTable(false), split = mergeTestTable(true);
+    std::vector<uint8_t> merged;
+    std::string err;
+    arscmerge::Stats st;
+    CHECK(arscmerge::merge(base, {split, split}, merged, err, &st), ("tables merge: " + err).c_str());
+    CHECK(st.typeChunks == 2 && st.entries == 2 && st.splits == 1, "the split's two chunks once; its repeat adds nothing");
+    const auto table = ResourceTable::parse(merged, err);
+    ResourceTable::Item it;
+    CHECK(table && table->lookup(0x7f010000, it) && it.value == "My App" && it.configs == 1, "the base's entries are untouched");
+    CHECK(table && table->lookup(0x7f010001, it) && it.name == "tagline" && it.value == "Slogan",
+          ("an entry only the split has: its name and string renumbered (" + it.name + " = " + it.value + ")").c_str());
+    CHECK(table && table->lookup(0x7f020000, it) && it.configs == 2, "a density the split adds: two configurations of drawable/icon");
+    CHECK(table && table->lookup(0x7f010002, it) && it.value == "x", "a later entry of the base still resolves");
+    std::vector<uint8_t> same;
+    CHECK(arscmerge::merge(base, {}, same, err) && same == base, "no splits: the table is unchanged byte for byte");
+    CHECK(!arscmerge::merge({1, 2, 3}, {split}, same, err), "a base that is not a table is refused");
+    CHECK(arscmerge::merge(base, {{9, 9, 9}}, same, err), "a split that is not a table is skipped");
+}
+
 static void testBundle() {
     std::printf("== bundle ==\n");
     CHECK(bundle::isBundle("a.xapk") && bundle::isBundle("B.APKS") && bundle::isBundle("c.apkm") && !bundle::isBundle("d.apk"),
@@ -6314,37 +6457,86 @@ static void testBundle() {
     fs::remove_all(dir, ec);
     fs::create_directories(dir);
 
-    // Inner APKs: a base with code, a native split, a resource-only split.
-    writeApk(dir / "base.apk", {{"classes.dex", buildDex()}, {"AndroidManifest.xml", {1, 2, 3}}});
-    writeApk(dir / "native.apk", {{"lib/arm64-v8a/libx.so", buildElf()}});
-    writeApk(dir / "res.apk", {{"res/values/strings.arsc", {9, 9}}});
-    writeApk(dir / "evil.apk", {{"classes.dex", buildDex()}});
-    const fs::path bundlePath = dir / "My App.xapk";
-    writeApk(bundlePath, {{"splits/split_config.arm64_v8a.apk", readAll(dir / "native.apk")},
-                          {"base.apk", readAll(dir / "base.apk")},
-                          {"split_config.xxhdpi.apk", readAll(dir / "res.apk")},
-                          {"../../escape/split_feature.apk", readAll(dir / "evil.apk")},
+    // An APKMirror-style bundle: the base (code, manifest, table, a v2 signing block), an ABI split, two density
+    // splits repeating a density-free file, a feature split with code, and a split with a hostile entry name.
+    const std::vector<uint8_t> manifest = {1, 2, 3};
+    writeApk(dir / "base.apk", {{"classes.dex", buildDex()}, {"AndroidManifest.xml", manifest}, {"resources.arsc", mergeTestTable(false)}});
+    const std::vector<uint8_t> baseApk = withSigningBlock(readAll(dir / "base.apk"));
+    writeApk(dir / "native.apk", {{"lib/arm64-v8a/libx.so", buildElf()}, {"AndroidManifest.xml", {7}}, {"META-INF/SPLIT.SF", {7}}});
+    writeApk(dir / "xx.apk", {{"res/drawable-xxhdpi-v4/icon.png", {0x89, 'P', 'N', 'G'}}, {"res/drawable-anydpi/x.xml", {5}},
+                              {"resources.arsc", mergeTestTable(true)}, {"AndroidManifest.xml", {7}}});
+    writeApk(dir / "hd.apk", {{"res/drawable-hdpi-v4/icon.png", {0x89, 'P', 'N', 'G', 2}}, {"res/drawable-anydpi/x.xml", {5}}});
+    writeApk(dir / "feature.apk", {{"classes.dex", buildDex()}, {"AndroidManifest.xml", {7}}});
+    writeApk(dir / "evil.apk", {{"../../evil.so", {6}}});
+    const std::string info = R"({"app_name": "My App", "release_version": "1.0", "versioncode": "7", "pname": "com.example.app", "min_api": "24",
+                                "arches": ["arm64-v8a"], "dpis": ["240", "480"], "languages": ["en", "fr"]})";
+    const fs::path bundlePath = dir / "com.example.app_1.0-7_a_very_long_store_file_name_that_would_not_fit_twice_apkmirror.com.apkm";
+    writeApk(bundlePath, {{"split_config.arm64_v8a.apk", readAll(dir / "native.apk")},
+                          {"base.apk", baseApk},
+                          {"split_config.xxhdpi.apk", readAll(dir / "xx.apk")},
+                          {"split_config.hdpi.apk", readAll(dir / "hd.apk")},
+                          {"split_feature.apk", readAll(dir / "feature.apk")},
+                          {"split_evil.apk", readAll(dir / "evil.apk")},
+                          {"info.json", std::vector<uint8_t>(info.begin(), info.end())},
                           {"icon.png", {1}}});
     const bundle::Result r = bundle::extract(bundlePath.string(), (dir / "out").string());
-    CHECK(r.ok(), "bundle extracts");
-    CHECK(r.apks.size() == 3 && r.skipped == 1, "base + native + code split kept, resource split skipped");
+    CHECK(r.ok() && r.apks.size() == 1 && r.merged == 5, ("one APK, five splits merged into it: " + r.error).c_str());
+    CHECK(r.summary.find("My App 1.0 (7), com.example.app, Android API 24+") == 0, ("the bundle describes itself: " + r.summary).c_str());
     if (!r.apks.empty()) {
-        CHECK(r.apks[0].base && r.apks[0].hasCode && fs::path(r.apks[0].path).filename() == "My App.apk", "base first, named after the bundle");
-        bool native = false, inside = true;
-        for (const auto& a : r.apks) {
-            native |= a.hasNative;
-            const std::string rel = fs::relative(a.path, dir / "out", ec).generic_string();
-            inside &= rel.rfind("..", 0) != 0 && fs::exists(a.path);
-        }
-        CHECK(native, "native split detected");
-        CHECK(inside, "every extracted file stays inside the destination");
+        const bundle::Extracted& m = r.apks.front();
+        CHECK(m.base && m.hasCode && m.hasNative, "the merged APK has the code and the native libraries");
+        CHECK(fs::path(m.path).filename() == "com.example.app-1.0.apk", ("named after the app: " + fs::path(m.path).filename().string()).c_str());
+        const std::string rel = fs::relative(m.path, dir / "out", ec).generic_string();
+        CHECK(rel.rfind("..", 0) != 0 && fs::exists(m.path), "it stays inside the destination");
+        ApkArchive apk;
+        std::vector<uint8_t> bytes;
+        CHECK(apk.open(m.path), "the merged APK opens");
+        CHECK(apk.readEntry("lib/arm64-v8a/libx.so", bytes) && apk.readEntry("res/drawable-xxhdpi-v4/icon.png", bytes) &&
+                  apk.readEntry("res/drawable-hdpi-v4/icon.png", bytes) && apk.readEntry("res/drawable-anydpi/x.xml", bytes),
+              "libraries and density files of the splits are in it");
+        CHECK(apk.readEntry("classes.dex", bytes) && apk.readEntry("classes2.dex", bytes), "the feature split's code follows the base's as classes2.dex");
+        CHECK(apk.readEntry("AndroidManifest.xml", bytes) && bytes == manifest && !apk.readEntry("META-INF/SPLIT.SF", bytes),
+              "the base's manifest; the splits' own manifests and signatures left out");
+        std::string err;
+        CHECK(apk.readEntry("resources.arsc", bytes), "a resource table");
+        const auto table = ResourceTable::parse(bytes, err);
+        ResourceTable::Item it;
+        CHECK(table && table->lookup(0x7f010001, it) && it.name == "tagline" && table->lookup(0x7f020000, it) && it.configs == 2,
+              "the table names what the splits add");
+        const std::vector<uint8_t> file = readAll(m.path);
+        const std::string magic = "APK Sig Block 42";
+        std::string notes;
+        for (const std::string& n : r.notes) notes += " | " + n;
+        CHECK(std::search(file.begin(), file.end(), magic.begin(), magic.end()) != file.end(), ("the base's signing block is kept" + notes).c_str());
     }
-    CHECK(!fs::exists(dir / "escape") && !fs::exists(dir.parent_path() / "escape"), "'..' entry name did not escape");
-    // Re-extraction reuses the files.
-    CHECK(bundle::extract(bundlePath.string(), (dir / "out").string()).apks.size() == 3, "second extraction works");
+    const auto noted = [&](const char* what) {
+        return std::any_of(r.notes.begin(), r.notes.end(), [&](const std::string& n) { return n.find(what) != std::string::npos; });
+    };
+    CHECK(noted("1 identical copies skipped") && noted("1 dex file(s) of feature splits") && noted("from 1 split(s) merged into the base table"),
+          "the notes say what was merged");
+    CHECK(!fs::exists(dir / "evil.so") && !fs::exists(dir / "out" / "evil.so") && !fs::exists(dir.parent_path() / "evil.so"),
+          "a '..' entry name inside a split did not escape");
+    // A second open reuses the merged APK.
+    const bundle::Result again = bundle::extract(bundlePath.string(), (dir / "out").string());
+    CHECK(again.ok() && again.apks.size() == 1 && again.merged == 5 && again.notes == r.notes, "a second open reuses the merge");
+
+    // A plain XAPK without metadata: named after the file.
+    writeApk(dir / "My App.xapk", {{"base.apk", readAll(dir / "base.apk")}, {"split_config.arm64_v8a.apk", readAll(dir / "native.apk")}});
+    const bundle::Result x = bundle::extract((dir / "My App.xapk").string(), (dir / "out").string());
+    CHECK(x.ok() && x.apks.size() == 1 && fs::path(x.apks[0].path).filename() == "My App.apk" && x.apks[0].hasNative, "an XAPK merges the same way");
 
     writeApk(dir / "empty.apks", {{"readme.txt", {1}}});
     CHECK(!bundle::extract((dir / "empty.apks").string(), (dir / "out").string()).ok(), "bundle without APKs is an error");
+
+    // The project remembers the bundle an APK came from, to make it again when the cache is gone.
+    Project p;
+    p.reset();
+    p.addApk((dir / "out" / "x.apk").string(), "x", bundlePath.string());
+    p.addApk((dir / "plain.apk").string(), "plain");
+    CHECK(p.save((dir / "p.apkspy").string()), "project with a bundle saved");
+    Project q;
+    CHECK(q.load((dir / "p.apkspy").string()) && q.apks().size() == 2 && q.apks()[0].bundle == bundlePath.string() && q.apks()[1].bundle.empty(),
+          "the bundle path survives the project file; a plain APK has none");
     fs::remove_all(dir, ec);
 }
 
@@ -6753,6 +6945,16 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && std::string(argv[1]) == "--native") return devNative(argv[2], argc > 3 ? argv[3] : "stats", argc > 4 ? static_cast<size_t>(std::atoi(argv[4])) : 40);
     if (argc == 4 && std::string(argv[1]) == "--aab-check") return devAabCheck(argv[2], argv[3]);
+    if (argc == 4 && std::string(argv[1]) == "--bundle") {  // developer aid: open a bundle the way the app does
+        const auto t0 = std::chrono::steady_clock::now();
+        const bundle::Result r = bundle::extract(argv[2], argv[3]);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("%s in %lld ms; merged %d split(s), skipped %d\n", r.ok() ? "ok" : r.error.c_str(), static_cast<long long>(ms), r.merged, r.skipped);
+        if (!r.summary.empty()) std::printf("  %s\n", r.summary.c_str());
+        for (const auto& n : r.notes) std::printf("  %s\n", n.c_str());
+        for (const auto& e : r.apks) std::printf("  %s [%s]%s%s\n", e.path.c_str(), e.label.c_str(), e.hasCode ? " code" : "", e.hasNative ? " native" : "");
+        return r.ok() ? 0 : 1;
+    }
     if (argc == 4 && std::string(argv[1]) == "--decompile") return devDecompile(argv[2], argv[3]);
     if (const char* only = std::getenv("APKSPY_TEST_ONLY"); only && std::string(only) == "websocket") {
         testWebSocketCapture();
@@ -6840,11 +7042,13 @@ int main(int argc, char** argv) {
     testNeonRemainder();
     testFlattenNesting();
     testJniRegistrations();
+    testArscMerge();
     testBundle();
     testDexContainer();
     testProjectEdits();
     testAnnotationsMarkdown();
     testMcpToolsEndToEnd();
+    testAgentApi();
     testBehaviorGraph();
     testApkDiff();
     testSourceMap();

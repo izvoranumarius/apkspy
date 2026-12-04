@@ -1,7 +1,9 @@
 #include "mcp/McpHost.hpp"
+#include "core/Paths.hpp"
+#include "mcp/AgentApi.hpp"
 
 McpHost::McpHost(Workspace& workspace, DeviceService* devices, bool gui,
-                 std::function<bool(const std::string&)> showPanel) {
+                 std::function<bool(const std::string&)> showPanel, std::function<std::string()> python) {
     McpServer::Info info;
     info.name = "apkspy";
     info.version = "1.0.0";
@@ -13,6 +15,12 @@ McpHost::McpHost(Workspace& workspace, DeviceService* devices, bool gui,
     env.gui = gui;
     env.showPanel = std::move(showPanel);
     registerApkSpyTools(*server_, env);
+    // Code mode: agents write Python against these tools (api_search, run_python).
+    agentapi::CodeModeEnv code;
+    code.endpoint = [this](std::string& url, std::string& token, std::string& error) { return scriptEndpoint(url, token, error); };
+    code.python = std::move(python);
+    code.supportDir = pathutil::toUtf8(pathutil::configDir() / "agent");
+    agentapi::registerCodeModeTools(*server_, std::move(code));
 }
 
 McpHost::~McpHost() { shutdown(); }

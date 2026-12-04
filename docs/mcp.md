@@ -3,6 +3,9 @@
 ApkSpy exposes the open project to AI assistants through the
 [Model Context Protocol](https://modelcontextprotocol.io). There are two ways to run it.
 
+Agents can also write Python against the same tools instead of calling them one by one: see
+[AI agents](agents.md) for `run_python`, code mode (`--code-mode`) and `ApkSpy --exec`.
+
 ## From the running app
 
 Open **File > Settings > AI (MCP)** and press
