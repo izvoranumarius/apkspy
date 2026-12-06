@@ -46,6 +46,9 @@ public:
     bool finishedWithErrors() const { return finishedWithErrors_.load(); }
     // Error count jadx reported at the end ("finished with errors, count: N").
     int failedClasses() const { return failedClasses_.load(); }
+    // Why the Java VM running jadx died before finishing ("out of memory", ...), "" when it did not. The output it
+    // left is incomplete. Valid once the state is no longer Running.
+    std::string crashReason() const;
     int elapsedSeconds() const;
 
     // Runs "jadx --version" on a worker thread and captures the first line.
@@ -74,6 +77,7 @@ private:
     std::atomic<int> total_{0};
     std::atomic<int> failedClasses_{0};
     std::atomic<bool> finishedWithErrors_{false};
+    std::string crashReason_;        // written by the worker before state_ leaves Running
     std::atomic<bool> cancelRequested_{false};
     std::mutex handleMutex_;         // guards the live child handle below
 #ifdef _WIN32

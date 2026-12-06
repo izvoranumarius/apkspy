@@ -74,6 +74,11 @@ int main(int argc, char** argv) {
     if (isHeadlessCommand(args)) return runHeadlessMcp(args);  // --mcp, --exec, --serve, --api, --install-skill
     try {
         Application app;
+        // Files given on the command line (Open with, drag onto the exe): opened once the window is up.
+        std::vector<std::string> files;
+        for (size_t i = 1; i < args.size(); ++i)
+            if (!args[i].empty() && args[i][0] != '-') files.push_back(args[i]);
+        app.openOnStart(std::move(files));
         return app.run();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

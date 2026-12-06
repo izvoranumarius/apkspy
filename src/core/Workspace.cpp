@@ -1,4 +1,5 @@
 #include "core/Workspace.hpp"
+#include "core/Profile.hpp"
 #include "analysis/Dalvik.hpp"
 #include <algorithm>
 #include <chrono>
@@ -240,7 +241,10 @@ bool Workspace::removeApk(Root* apkRoot) {
         return false;
     }
     jadxQueue_.erase(std::remove(jadxQueue_.begin(), jadxQueue_.end(), group), jadxQueue_.end());
-    if (jadxActiveGroup_ == group) jadxActiveGroup_.clear();
+    if (jadxActiveGroup_ == group) {
+        treeStream_.stop();  // its tree is about to go
+        jadxActiveGroup_.clear();
+    }
     search_.stop();  // hits may reference nodes of the removed trees
     documents_.erase(std::remove_if(documents_.begin(), documents_.end(),
                                     [&](const std::unique_ptr<Document>& d) { return d->rootGroup() == group; }),
@@ -320,6 +324,7 @@ void Workspace::startNextJadx() {
         if (search_.group() == group) search_.stop();
         if (jadx_.start(jadxPath_, apk->apkPath, dec->outDir, jadxArgs_)) {
             jadxActiveGroup_ = group;
+            treeStream_.begin(*dec->tree, pathutil::fromUtf8(sourcesDir(dec->outDir)));
             log("Running jadx on " + apk->apkPath + "...", "jadx");
             return;
         }
@@ -396,10 +401,23 @@ void Workspace::update() {
             float const elapsed = std::chrono::duration<float>(now - lastTreeRefresh_).count();
             if (elapsed > 1.5f) {
                 lastTreeRefresh_ = now;
-                refreshDecompiledTree();
+                bool changed = false;
+                if (treeStream_.active()) treeStream_.pump(false, changed);
+                if (changed) ++treeEpochs_[jadxActiveGroup_];
             }
         }
         return;
+    }
+
+    if (!jadxActiveGroup_.empty() && treeStream_.active()) {
+        if (s == JadxRunner::State::Done) {
+            // One last listing, now that jadx has written everything (on the worker too: a big output takes a while).
+            bool changed = false;
+            const bool finished = treeStream_.pump(true, changed);
+            if (changed) ++treeEpochs_[jadxActiveGroup_];
+            if (!finished) return;
+        }
+        treeStream_.stop();
     }
 
     if (!jadxActiveGroup_.empty()) {
@@ -408,15 +426,21 @@ void Workspace::update() {
         if (s == JadxRunner::State::Done) {
             // Record that these results are complete so a later session can
             // re-attach them without re-running jadx.
-            if (const Root* dec = rootByGroup(group, Root::Kind::Decompiled))
+            const std::string crash = jadx_.crashReason();
+            // Incomplete output is not marked "done", so the next session decompiles again.
+            if (const Root* dec = rootByGroup(group, Root::Kind::Decompiled); dec && crash.empty())
                 writeMarker(pathutil::fromUtf8(dec->outDir), "done");
-            refreshDecompiledTree(group);
+            ++treeEpochs_[group];  // complete now (the last listing above)
             ensureSymbolIndex(group);  // index the finished tree for Ctrl+click
             // Show the results only when there is code to show and the user is
             // not reading something already (a jump while browsing Files is jarring).
             const Root* dec = rootByGroup(group, Root::Kind::Decompiled);
             if (documents_.empty() && dec && dec->tree && !dec->tree->children().empty()) decompileSwitch_ = true;
-            if (jadx_.finishedWithErrors())
+            if (!crash.empty()) {
+                decompileFailure_ = true;
+                log("Decompilation of " + group + " stopped early, only part of the code was decompiled: " + crash +
+                        ", then decompile again.", "jadx");
+            } else if (jadx_.finishedWithErrors())
                 log("Decompilation of " + group + " finished; jadx reported " + std::to_string(jadx_.failedClasses()) +
                     " error(s) (code it could not decompile). Everything else is available.", "jadx");
             else
@@ -426,7 +450,10 @@ void Workspace::update() {
             log("Decompilation of " + group + " was cancelled - partial results were discarded", "jadx");
         } else if (s == JadxRunner::State::Failed) {
             decompileFailure_ = true;
-            log("Decompilation of " + group + " failed. Check the jadx path in File > Settings > JADX", "jadx");
+            if (const std::string crash = jadx_.crashReason(); !crash.empty())
+                log("Decompilation of " + group + " failed: " + crash + ", then decompile again.", "jadx");
+            else
+                log("Decompilation of " + group + " failed. Check the jadx path in File > Settings > JADX", "jadx");
         }
     }
     startNextJadx();
@@ -888,6 +915,7 @@ void Workspace::closeAll() {
     analysis_.clear();
     analysisReported_.clear();
     treeEpochs_.clear();
+    treeStream_.stop();
     if (export_.busy()) export_.cancel();  // items point into the cleared trees
     jadxQueue_.clear();
     // An active jadx run is left alone: its output directory is orphaned and
@@ -905,6 +933,7 @@ Document* Workspace::takeFocusRequest() {
 
 void Workspace::log(std::string message, const char* source) {
     log_.push_back("[" + std::string(source) + "] " + std::move(message));
+    if (prof::on() && log_.back().find("progress:") == std::string::npos) prof::mark("log: " + log_.back());
 }
 
 void Workspace::applyPendingTabs(Root::Kind kind, const std::string& group) {

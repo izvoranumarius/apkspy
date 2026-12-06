@@ -24,8 +24,8 @@ public:
 
     // argv[0] is the executable (resolved via PATH on POSIX; on Windows a
     // .bat/.cmd is run through cmd.exe). Returns an invalid process when it
-    // could not be started.
-    static ChildProcess spawn(const std::vector<std::string>& argv);
+    // could not be started. `cwd`, when given, is the child's working folder (where a JVM drops its crash logs).
+    static ChildProcess spawn(const std::vector<std::string>& argv, const std::string& cwd = {});
 
     ChildProcess() = default;
     ChildProcess(ChildProcess&& other) noexcept { steal(std::move(other)); }

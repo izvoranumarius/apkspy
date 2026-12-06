@@ -31,6 +31,9 @@ class Application {
 public:
     Application();
     ~Application();
+    // Files given on the command line ("ApkSpy app.apk", Open with): APKs, bundles or a project, opened once the
+    // window is up.
+    void openOnStart(std::vector<std::string> paths) { openOnStart_ = std::move(paths); }
     Application(const Application&) = delete;
     Application& operator=(const Application&) = delete;
 
@@ -92,6 +95,17 @@ private:
     bool saveProjectAs(const std::string& path);
     bool openProject(const std::string& path);
     void addApkPaths(const std::vector<std::string>& requested);
+    std::vector<std::string> openOnStart_;
+    // Bundles are merged on a worker thread (seconds for a big .apkm) behind a loading overlay, and their APKs join
+    // the project once it is done. Opens asked for meanwhile queue up behind it, in order.
+    struct BundleJob;
+    std::unique_ptr<BundleJob> bundleJob_;
+    std::vector<std::vector<std::string>> openQueue_;
+    bool loadingShown_ = false;
+    void pollBundleJob();
+    void drawLoadingOverlay();
+    // APK paths with the bundle each came from ("" for none).
+    void addOpenedApks(const std::vector<std::pair<std::string, std::string>>& paths);
     void addRecent(const std::string& path);
     void drawRecentProjects();
 

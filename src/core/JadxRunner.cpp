@@ -46,6 +46,7 @@ bool JadxRunner::start(const std::string& jadxPath, const std::string& apkPath, 
     total_ = 0;
     failedClasses_ = 0;
     finishedWithErrors_ = false;
+    crashReason_.clear();
     exitCode_ = 0;
     cancelRequested_ = false;
 
@@ -113,10 +114,28 @@ void JadxRunner::countLine(const std::string& line) {
     // "ERROR - finished with errors, count: 102" is jadx's own total.
     const size_t at = line.find("finished with errors, count: ");
     if (at != std::string::npos) failedClasses_ = std::atoi(line.c_str() + at + 29);
+    // The JVM dying is not "finished with errors": what is on disk is a fraction of the app.
+    if (crashReason_.empty()) {
+        if (line.find("insufficient memory for the Java Runtime") != std::string::npos)
+            crashReason_ = "the computer had no memory left for Java. Close other programs, or give jadx fewer "
+                           "threads (-j 2 in File > Settings > JADX)";
+        else if (line.find("java.lang.OutOfMemoryError") != std::string::npos)
+            crashReason_ = "jadx ran out of Java heap. Give it more (the JAVA_OPTS environment variable, e.g. "
+                           "-Xmx6g) or fewer threads (-j 2 in File > Settings > JADX)";
+        else if (line.find("A fatal error has been detected by the Java Runtime") != std::string::npos)
+            crashReason_ = "the Java VM crashed (its hs_err_pid log is in the output folder)";
+    }
+}
+
+std::string JadxRunner::crashReason() const {
+    if (state_.load() == State::Running) return {};
+    return crashReason_;
 }
 
 void JadxRunner::runDecompile(const std::vector<std::string>& argv) {
-    ChildProcess proc = ChildProcess::spawn(argv);
+    // Run inside the output folder: a crashing JVM writes hs_err_pid*.log into its working folder, which would
+    // otherwise be ApkSpy's.
+    ChildProcess proc = ChildProcess::spawn(argv, outDir_);
     if (!proc.valid()) {
         state_ = State::Failed;
         return;

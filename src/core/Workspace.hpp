@@ -17,6 +17,7 @@
 #include "core/NavHistory.hpp"
 #include "core/RootKind.hpp"
 #include "core/SymbolIndex.hpp"
+#include "core/TreeStream.hpp"
 #include "document/Document.hpp"
 #include "core/JadxRunner.hpp"
 #include "core/SearchService.hpp"
@@ -431,6 +432,7 @@ private:
     EditRecord* findEdit(const std::string& group, RootKind kind, const std::string& nodePath);
     Document* documentFor(const EditRecord& r);
     std::unordered_map<std::string, uint64_t> treeEpochs_;  // per-group tree change counter
+    TreeStream treeStream_;  // grows the Decompiled tree of the running jadx job from a worker-thread listing
     uint64_t stateVersion_ = 1;
 
     // Decompile scheduling: one jadx run at a time, queued per APK group.

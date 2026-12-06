@@ -22,9 +22,11 @@
 #include "ui/ExplorerPanel.hpp"
 #include "ui/McpSettings.hpp"
 #include "app/ShortcutKeys.hpp"
+#include "core/Profile.hpp"
 #include "mcp/AgentApi.hpp"
 #include "app/SystemTheme.hpp"
 #include "core/Bundle.hpp"
+#include <atomic>
 #include "ui/BookmarksPanel.hpp"
 #include "ui/EditsPanel.hpp"
 #include "ui/InsightsPanel.hpp"
@@ -86,10 +88,23 @@ namespace {
 constexpr int kLayoutVersion = 22;  // 22: Analysis with the code in the centre and a tools drawer
 }  // namespace
 
+struct Application::BundleJob {
+    std::vector<std::string> requested;   // the paths asked for, in order
+    std::vector<std::string> bundles;     // the bundles among them
+    std::vector<bundle::Result> results;  // one per bundle, written by the worker
+    std::atomic<size_t> finished{0};      // bundles done
+    std::atomic<bool> done{false};
+    double startedAt = 0;
+    std::thread worker;
+};
+
 Application::Application()
     : settingsDialog_(workspace_, settings_, devices_) {
+    prof::mark("startup: Application constructor");
     initWindow();
+    prof::mark("startup: window created");
     initImGui();
+    prof::mark("startup: ImGui and fonts ready");
     mcp_ = std::make_unique<McpHost>(workspace_, &devices_, true, [this](const std::string& title) { return showPanel(title); },
                                      [this] { return settings_.getString(Settings::kPythonPath, "python"); });
     // A queued MCP call wakes the event loop instead of waiting for input.
@@ -157,8 +172,10 @@ Application::Application()
         if (!find.empty()) hint += "\n" + find + "  find in project";
         ui::emptyState("No file open", hint.c_str());
     });
+    prof::mark("startup: panels created");
     initPerspectives();
     loadSettings();
+    prof::mark("startup: settings loaded (and last session restored)");
     initTitleBar();
     mcpSettings_->autoStart();
     mcpSettings_->publishAgentSession();
@@ -355,6 +372,7 @@ void Application::saveSettings() {
 
 void Application::shutdown() {
     if (!window_) return;
+    if (bundleJob_ && bundleJob_->worker.joinable()) bundleJob_->worker.join();  // a merge cannot be interrupted
     saveSettings();
     // MCP first: no tool call may run against a workspace being torn down.
     agentapi::removeSession();
@@ -425,7 +443,7 @@ int Application::run() {
                           workspace_.jadx().state() == JadxRunner::State::Running ||
                           workspace_.search().running() || ImGui::GetIO().WantTextInput ||
                           mcp_->dispatcher().hasPending() || devices_.logcatRunning() ||
-                          devices_.monitoring();
+                          devices_.monitoring() || bundleJob_ != nullptr;
         if (busy) glfwPollEvents();
         else glfwWaitEventsTimeout(0.10);
         // ImGui answers input over a few frames (a tab selected by a click only
@@ -442,10 +460,23 @@ int Application::run() {
             mcp_->pump();
             scriptPanel_->pollOutput();
             workspace_.update();
+            pollBundleJob();
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
         frame();
+        if (!openOnStart_.empty()) {  // after the first frame: the window shows before the work starts
+            std::vector<std::string> paths = std::move(openOnStart_);
+            openOnStart_.clear();
+            std::vector<std::string> apks;
+            for (const std::string& p : paths) {
+                std::string ext = pathutil::toUtf8(fs::path(pathutil::fromUtf8(p)).extension());
+                for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (ext == ".apkspy") openProject(p);
+                else apks.push_back(p);
+            }
+            if (!apks.empty()) addApkPaths(apks);
+        }
     }
     return 0;
 }
@@ -469,6 +500,7 @@ void Application::setZoom(float zoom) {
 void Application::frame() {
     if (inFrame_) return;
     inFrame_ = true;
+    const double frameStart = prof::on() ? prof::ms() : 0.0;
 
     // Tell the panels which ABIs the selected device runs.
     {
@@ -526,6 +558,7 @@ void Application::frame() {
         showPanel("Decoder");
     }
     workspace_.update();
+    pollBundleJob();
     ImGui_ImplOpenGL3_NewFrame();  // creates the font texture on the first frame
     if (fontBuildDataPending_) {
         // The texture is on the GPU now: drop the atlas' CPU copies.
@@ -657,6 +690,7 @@ void Application::frame() {
     drawWindowBorder();
 
     palette_->draw();
+    drawLoadingOverlay();
     ImGui::Render();
     int w = 0, h = 0;
     glfwGetFramebufferSize(window_, &w, &h);
@@ -666,6 +700,12 @@ void Application::frame() {
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     glfwSwapBuffers(window_);
     inFrame_ = false;
+    if (prof::on()) {  // the first frames, and every frame whose own work is slow enough to be felt
+        static int frames = 0;
+        const double took = prof::ms() - frameStart;
+        if (++frames <= 3) prof::mark("frame " + std::to_string(frames) + " shown (" + std::to_string(static_cast<int>(took)) + " ms)");
+        else if (took > 50) prof::mark("slow frame: " + std::to_string(static_cast<int>(took)) + " ms");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,15 +932,50 @@ bool Application::openProject(const std::string& path) {
 
 void Application::addApkPaths(const std::vector<std::string>& requested) {
     if (!project_.isOpen()) project_.reset();
+    if (bundleJob_) {  // one open at a time, in the order asked
+        openQueue_.push_back(requested);
+        return;
+    }
     // Bundles are turned into APKs (bundle::extract): an .xapk / .apks / .apkm into one APK, its base with every
     // split merged in; an .aab into one APK per module. The project remembers the bundle the APK came from.
+    auto job = std::make_unique<BundleJob>();
+    for (const std::string& path : requested)
+        if (bundle::isBundle(path)) job->bundles.push_back(path);
+    if (job->bundles.empty()) {
+        std::vector<std::pair<std::string, std::string>> paths;
+        for (const std::string& path : requested) paths.emplace_back(path, std::string());
+        addOpenedApks(paths);
+        return;
+    }
+    job->requested = requested;
+    job->results.resize(job->bundles.size());
+    job->startedAt = glfwGetTime();
+    prof::mark("open: bundle merge started");
+    BundleJob* j = job.get();
+    job->worker = std::thread([j, dest = Workspace::jadxCacheRoot() + "/bundles"] {
+        for (size_t i = 0; i < j->bundles.size(); ++i) {
+            j->results[i] = bundle::extract(j->bundles[i], dest);
+            j->finished = i + 1;
+        }
+        j->done = true;
+        glfwPostEmptyEvent();  // wake the UI thread
+    });
+    bundleJob_ = std::move(job);
+}
+
+void Application::pollBundleJob() {
+    if (!bundleJob_ || !bundleJob_->done.load()) return;
+    std::unique_ptr<BundleJob> job = std::move(bundleJob_);
+    job->worker.join();
+    prof::mark("open: bundle merge finished");
     std::vector<std::pair<std::string, std::string>> paths;  // APK, the bundle it came from ("" if none)
-    for (const std::string& path : requested) {
+    size_t next = 0;
+    for (const std::string& path : job->requested) {
         if (!bundle::isBundle(path)) {
             paths.emplace_back(path, std::string());
             continue;
         }
-        const bundle::Result r = bundle::extract(path, Workspace::jadxCacheRoot() + "/bundles");
+        const bundle::Result& r = job->results[next++];
         if (!r.ok()) {
             workspace_.log("Cannot open bundle " + path + ": " + r.error);
             continue;
@@ -913,12 +988,89 @@ void Application::addApkPaths(const std::vector<std::string>& requested) {
         if (!r.summary.empty()) workspace_.log("  " + r.summary);
         for (const std::string& note : r.notes) workspace_.log("  " + note);
     }
+    addOpenedApks(paths);
+    saveSettings();
+    if (!openQueue_.empty()) {
+        std::vector<std::string> queued = std::move(openQueue_.front());
+        openQueue_.erase(openQueue_.begin());
+        addApkPaths(queued);
+    }
+}
+
+void Application::addOpenedApks(const std::vector<std::pair<std::string, std::string>>& paths) {
+    if (!project_.isOpen()) project_.reset();
     for (const auto& [path, source] : paths) {
         std::string const group = project_.uniqueGroupName(
             pathutil::toUtf8(fs::path(pathutil::fromUtf8(path)).stem()));
+        prof::mark("open: addApk " + group);
         if (!workspace_.addApk(path, group)) continue;
+        prof::mark("open: addApk returned");
         project_.addApk(pathutil::normalize(path), group, source);
     }
+}
+
+// The loading screen while bundles are merged: a modal card over the dimmed window (so nothing changes the
+// project underneath), with a spinner, what is being opened and an indeterminate bar. Shown only once the work
+// has taken a moment: reopening a bundle merged before takes milliseconds and must not flash a dialog.
+void Application::drawLoadingOverlay() {
+    static const char* kId = "##apkspy-loading";
+    if (!bundleJob_) {
+        if (loadingShown_) {
+            loadingShown_ = false;
+            if (ImGui::BeginPopupModal(kId, nullptr, ImGuiWindowFlags_NoTitleBar)) {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+        }
+        return;
+    }
+    const BundleJob& job = *bundleJob_;
+    const double elapsed = glfwGetTime() - job.startedAt;
+    if (elapsed < 0.2 && !loadingShown_) return;
+    loadingShown_ = true;
+    if (!ImGui::IsPopupOpen(kId)) ImGui::OpenPopup(kId);
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 26.f, 0.f), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.25f, em * 1.1f));
+    const bool open = ImGui::BeginPopupModal(kId, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar();
+    if (!open) return;
+    const size_t total = job.bundles.size();
+    const size_t done = std::min(job.finished.load(), total - 1);
+    std::string name = pathutil::toUtf8(fs::path(pathutil::fromUtf8(job.bundles[done])).filename());
+    if (name.size() > 44) {  // APKMirror names run to 100 characters: keep the start (the app) and the extension
+        size_t cut = 30;
+        while (cut > 0 && (static_cast<unsigned char>(name[cut]) & 0xC0) == 0x80) --cut;  // not inside a UTF-8 character
+        name = name.substr(0, cut) + "..." + name.substr(name.size() - 10);
+    }
+
+    // Spinner: an arc turning at a steady pace, in the accent colour.
+    const float r = em * 0.62f;
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    const ImVec2 centre(at.x + r, at.y + r + em * 0.1f);
+    const float a = static_cast<float>(ImGui::GetTime()) * 5.5f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddCircle(centre, r, ImGui::GetColorU32(ImGuiCol_Border), 32, r * 0.26f);
+    dl->PathArcTo(centre, r, a, a + 1.9f, 20);
+    dl->PathStroke(ImGui::GetColorU32(ImGuiCol_CheckMark), ImDrawFlags_None, r * 0.26f);
+    ImGui::Dummy(ImVec2(r * 2.f + em * 0.2f, r * 2.f));
+    ImGui::SameLine(0.f, em * 0.7f);
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextUnformatted(("Opening " + name).c_str());
+    std::string detail = "Merging the split APKs into one APK";
+    if (total > 1) detail += " (" + std::to_string(done + 1) + " of " + std::to_string(total) + ")";
+    ImGui::TextDisabled("%s", detail.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
+    ImGui::Dummy(ImVec2(0.f, em * 0.35f));
+    ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
+    ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-FLT_MIN, em * 0.3f), "");
+    ImGui::PopStyleColor();
+    if (elapsed >= 3.0) ImGui::TextDisabled("%d s", static_cast<int>(elapsed));
+    ImGui::EndPopup();
 }
 
 void Application::addRecent(const std::string& path) {

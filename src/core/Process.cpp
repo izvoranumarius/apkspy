@@ -77,7 +77,7 @@ void trimEol(std::string& s) {
 
 }  // namespace
 
-ChildProcess ChildProcess::spawn(const std::vector<std::string>& argv) {
+ChildProcess ChildProcess::spawn(const std::vector<std::string>& argv, const std::string& cwd) {
     ChildProcess proc;
     if (argv.empty() || argv[0].empty()) return proc;
 #ifdef _WIN32
@@ -120,8 +120,9 @@ ChildProcess ChildProcess::spawn(const std::vector<std::string>& argv) {
     std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
     buf.push_back(0);
     // Created suspended so it is inside the job before it can spawn children.
+    const std::wstring wcwd = cwd.empty() ? std::wstring() : toWide(cwd);
     BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                             nullptr, nullptr, &si, &pi);
+                             nullptr, wcwd.empty() ? nullptr : wcwd.c_str(), &si, &pi);
     writeEnd.reset();  // the child holds its own copy now
     nul.reset();
     if (!ok) return proc;
@@ -155,6 +156,9 @@ ChildProcess ChildProcess::spawn(const std::vector<std::string>& argv) {
     posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&actions, fds[0]);
     posix_spawn_file_actions_addclose(&actions, fds[1]);
+#if defined(__APPLE__) || (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 29)))
+    if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&actions, cwd.c_str());
+#endif
     // Own process group: cancellation signals the group, not just the
     // launcher script (which would orphan its java child).
     posix_spawnattr_t attr;
